@@ -175,8 +175,18 @@ internal class MediaWriteController(
     internal fun onReadMediaPermissionResult() {
         val targets = targetsAwaitingReadAccess
         targetsAwaitingReadAccess = emptyList()
-        // 无论用户是否同意都继续：拿到权限能反查到媒体条目，拿不到就退回直接写文件。
-        requestWriteAccess(targets)
+        // 无论用户是否同意都继续。同意之后之前反查失败（uri 为 null）的项目现在可能
+        // 能拿到媒体条目地址了，必须重新反查一次，否则它们仍会拿着只读的相册选择器
+        // 地址去写入并全部失败。
+        scope.launch {
+            val resolved =
+                withContext(Dispatchers.IO) {
+                    targets.map { target ->
+                        if (target.uri == null) target.copy(uri = mediaStoreUri(target.item)) else target
+                    }
+                }
+            requestWriteAccess(resolved)
+        }
     }
 
     internal fun onWriteAuthorizationResult(resultCode: Int) {
