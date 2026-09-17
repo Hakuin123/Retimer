@@ -256,7 +256,8 @@ internal fun EditMediaPage(
 
     /** 目标时间输入框的初值：取所选媒体里最早的时间，取不到就用此刻。 */
     fun seedFields(items: List<MediaItem>) {
-        val seed = items.mapNotNull { it.metadataTime }.minOrNull() ?: Instant.now()
+        // SAF 选中的文件不在媒体库，metadataTime 为空；用读到的文件日期补上。
+        val seed = items.mapNotNull { it.metadataTime ?: fileDates[it.id] }.minOrNull() ?: Instant.now()
         fields = seed.toFields(zoneId)
     }
 
@@ -300,7 +301,12 @@ internal fun EditMediaPage(
 
     /** 按当前模式与填写内容生成预览行。 */
     fun buildRows(): List<EditRow> {
-        val current = media
+        // SAF 选中的文件不在媒体库，metadataTime 为空；统一日期/统一时间/平移都要以
+        // 各自的原时间为依据，这里先用读到的文件日期补齐，否则"保留原时间"会被改成午夜。
+        val current =
+            media.map { item ->
+                if (item.metadataTime == null) item.copy(metadataTime = fileDates[item.id]) else item
+            }
         val chosen = mode ?: return emptyList()
         val date = parseDate(fields)
         val time = parseTime(fields)
