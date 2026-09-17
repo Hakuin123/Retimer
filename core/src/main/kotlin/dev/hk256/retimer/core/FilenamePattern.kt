@@ -197,12 +197,23 @@ internal class CompiledFilenamePattern(
     private val regex: Regex,
     val includesTime: Boolean,
 ) {
-    /** 在文件名里找这段规则；找不到，或数字不是合法日期时返回 null。 */
+    /**
+     * 在文件名里找这段规则；找不到，或所有匹配的数字都不是合法日期时返回 null。
+     *
+     * 要遍历全部匹配而不是只看第一个：文件名里可能先出现一个"长得像日期但不合法"
+     * 的串（如 `IMG_2024-02-31_2024-01-15.jpg` 里的 2 月 31 日），只看第一个匹配
+     * 会把后面合法的日期一起错过。
+     */
     fun find(
         filename: String,
         zoneId: ZoneId,
+    ): PatternMatch? = regex.findAll(filename).firstNotNullOfOrNull { match -> parse(match, zoneId) }
+
+    /** 解析一次匹配；数字不是合法日期时返回 null（调用方继续试下一个匹配）。 */
+    private fun parse(
+        match: MatchResult,
+        zoneId: ZoneId,
     ): PatternMatch? {
-        val match = regex.find(filename) ?: return null
         var year: Int? = null
         var month: Int? = null
         var day: Int? = null

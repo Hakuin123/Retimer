@@ -53,6 +53,22 @@ class FilenameDateParserTest {
     }
 
     @Test
+    fun invalidEarlierMatchDoesNotShadowLaterValidDate() {
+        // 第一个"长得像日期但不合法"的匹配（2 月 31 日）不能把后面合法的日期一起错过。
+        assertEquals(
+            Instant.parse("2024-01-15T00:00:00Z"),
+            parser.findBestMatch(
+                "IMG_2024-02-31_2024-01-15.jpg",
+                listOf(FilenameRule("user", "yyyy-MM-dd")),
+            )?.value,
+        )
+        assertEquals(
+            Instant.parse("2024-01-31T00:00:00Z"),
+            parser.findBestMatch("20241301_photo_20240131.jpg")?.value,
+        )
+    }
+
+    @Test
     fun defaultRulesRecognizeTheirOwnExamples() {
         // 列表上给用户看的"示例"必须真的能被这条规则解析出来：示例和匹配是同一条规则的两个方向。
         val sample = Instant.parse("2024-01-31T13:45:59Z")
