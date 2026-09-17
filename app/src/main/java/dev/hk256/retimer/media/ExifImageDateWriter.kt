@@ -58,6 +58,11 @@ class ExifImageDateWriter(
 
             // 先尝试直接改媒体库里的拍摄日期（有的设备接受），改不动也不代表图库没更新：
             // Android 14 起这个值由 MediaProvider 按文件元数据推导，所以必须读回来才知道。
+            //
+            // 整段只对媒体库条目做：SAF 选中的文件不在媒体库里，galleryDateMatches 对它们
+            // 恒为 false，不拦住的话每张都会白等完整个轮询超時，最后还要误报一条
+            // "图库中的拍摄日期未能更新"。
+            val reasons = mutableListOf<String>()
             if (isMediaItemUri(uri)) {
                 runCatching {
                     contentResolver.update(
@@ -69,19 +74,18 @@ class ExifImageDateWriter(
                         null,
                     )
                 }
+                // 媒体库是异步跟着文件走的：文件写完后 MediaProvider 才重算这一格，
+                // 刚写完立刻读会读到旧值。这里短暂重试几次，避免误报"未能更新"。
+                var galleryUpdated = galleryDateMatches(uri, target)
+                var waited = 0L
+                while (!galleryUpdated && waited < GALLERY_UPDATE_TIMEOUT_MS) {
+                    delay(GALLERY_UPDATE_POLL_MS)
+                    waited += GALLERY_UPDATE_POLL_MS
+                    galleryUpdated = galleryDateMatches(uri, target)
+                }
+                // 没能做到的部分逐条说明，避免只给一个"部分成功"让人猜。
+                if (!galleryUpdated) reasons += "图库中的拍摄日期未能更新"
             }
-            // 媒体库是异步跟着文件走的：文件写完后 MediaProvider 才重算这一格，
-            // 刚写完立刻读会读到旧值。这里短暂重试几次，避免误报"未能更新"。
-            var galleryUpdated = galleryDateMatches(uri, target)
-            var waited = 0L
-            while (!galleryUpdated && waited < GALLERY_UPDATE_TIMEOUT_MS) {
-                delay(GALLERY_UPDATE_POLL_MS)
-                waited += GALLERY_UPDATE_POLL_MS
-                galleryUpdated = galleryDateMatches(uri, target)
-            }
-            // 没能做到的部分逐条说明，避免只给一个"部分成功"让人猜。
-            val reasons = mutableListOf<String>()
-            if (!galleryUpdated) reasons += "图库中的拍摄日期未能更新"
             if (targets.fileModifiedTime) {
                 // 优先用媒体库里的真实路径：相册选择器给的路径是系统内部副本，改了也没意义。
                 val path = mediaFilePath(uri) ?: item.filePath
