@@ -107,7 +107,7 @@ private fun RepairSource.info(): RepairSourceInfo =
             RepairSourceInfo(
                 icon = Icons.Rounded.PhotoCameraBack,
                 title = "使用元数据更正时间",
-                description = "启用「同步文件修改时间」后，可使用文件中的元数据来更正相册中图片和视频的顺序",
+                description = "读取照片 EXIF 中的拍摄日期作为候选值（暂不支持视频）",
             )
         RepairSource.FILENAME ->
             RepairSourceInfo(
@@ -217,8 +217,12 @@ internal fun RepairMediaPage(
         if (media.isEmpty() || analyzing) return
         scope.launch {
             analyzing = true
-            runAnalysis()
-            analyzing = false
+            // 分析中途出任何差错也要把开关收回来，否则 FAB 会永远卡在"正在分析"。
+            try {
+                runAnalysis()
+            } finally {
+                analyzing = false
+            }
         }
     }
 
@@ -236,8 +240,11 @@ internal fun RepairMediaPage(
                 stage = RepairStage.CONFIG
                 // 选择媒体后立即分析，不需要再点一次按钮。
                 analyzing = true
-                runAnalysis()
-                analyzing = false
+                try {
+                    runAnalysis()
+                } finally {
+                    analyzing = false
+                }
             }
         }
 
@@ -411,7 +418,13 @@ internal fun RepairMediaPage(
     if (confirmApply) {
         AlertDialog(
             onDismissRequest = { confirmApply = false },
-            title = { Text("应用 ${rows.count { it.included }} 项修正？", style = AppTypeScale.dialogTitle) },
+            title = {
+                // 与 applyRepairs 同一口径：只数"勾选了且有候选时间"的项目。
+                Text(
+                    "应用 ${rows.count { it.included && it.candidate.value != null }} 项修正？",
+                    style = AppTypeScale.dialogTitle,
+                )
+            },
             text = {
                 Text(
                     if (writer.syncModified) {
