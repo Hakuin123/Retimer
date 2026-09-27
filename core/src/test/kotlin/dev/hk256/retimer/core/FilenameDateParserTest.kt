@@ -49,7 +49,14 @@ class FilenameDateParserTest {
 
     @Test
     fun rejectsInvalidDate() {
-        assertNull(parser.findBestMatch("IMG_2024-02-31.jpg")?.value)
+        val rules = listOf(FilenameRule("user", "yyyy-MM-dd"))
+
+        assertEquals(
+            Instant.parse("2024-02-29T00:00:00Z"),
+            parser.findBestMatch("IMG_2024-02-29.jpg", rules)?.value,
+        )
+        assertNull(parser.findBestMatch("IMG_2024-02-31.jpg", rules))
+        assertNull(parser.findBestMatch("IMG_2023-02-29.jpg", rules))
     }
 
     @Test
