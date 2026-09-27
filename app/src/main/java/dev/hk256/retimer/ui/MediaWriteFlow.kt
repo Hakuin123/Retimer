@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 白隐Hakuin
+//
+// SPDX-License-Identifier: GPL-3.0-only
 package dev.hk256.retimer.ui
 
 import android.Manifest
