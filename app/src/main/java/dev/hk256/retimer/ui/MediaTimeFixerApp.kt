@@ -312,7 +312,13 @@ fun MediaTimeFixerApp(
                                 onTopBarScrollReset = ::resetTopBarScroll,
                             )
                         AppPage.TOOLS -> ToolsPage(onShowMessage = ::showMessage)
-                        AppPage.SETTINGS -> SettingsPage(settings = settings, onShowMessage = ::showMessage)
+                        AppPage.SETTINGS ->
+                            SettingsPage(
+                                settings = settings,
+                                onShowMessage = ::showMessage,
+                                onFlowActiveChange = { flowActive = it },
+                                onTopBarScrollReset = ::resetTopBarScroll,
+                            )
                     }
                 }
             }

@@ -1,9 +1,15 @@
+// SPDX-FileCopyrightText: 2026 白隐Hakuin
+//
+// SPDX-License-Identifier: GPL-3.0-only
+
 package dev.hk256.retimer.ui
 
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -22,8 +28,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Label
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Balance
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
@@ -50,6 +58,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,14 +91,72 @@ private const val GITHUB_PROFILE_URL = "https://github.com/Hakuin123"
 private const val FEEDBACK_URL = "https://github.com/Hakuin123/Retimer/issues"
 private const val RELEASES_URL = "https://github.com/Hakuin123/Retimer/releases"
 
+/** 设置页的两个阶段：设置列表本身，以及从「关于」进入的子页面。 */
+private enum class SettingsStage {
+    OVERVIEW,
+    LICENSES,
+}
+
+/**
+ * 设置页外壳。
+ *
+ * 设置页原本只有一张列表，现在有了一个二级页面（第三方开源许可），所以外壳负责：
+ * 阶段切换与过渡动画、系统返回键、以及把「是否处在整屏流程里」上报给顶栏
+ * ——处在子页面时顶栏的抽屉入口要换成返回按钮，底部导航也要让位。
+ *
+ * 具体的列表与子页面各自是一个 stage，阶段之间的切换规则集中在这里，不散落到
+ * 各个入口的点击回调里。
+ */
 @Composable
 internal fun SettingsPage(
     settings: AppSettingsState,
     onShowMessage: (String) -> Unit,
+    onFlowActiveChange: (Boolean) -> Unit,
+    onTopBarScrollReset: () -> Unit,
+) {
+    var stage by remember { mutableStateOf(SettingsStage.OVERVIEW) }
+
+    // 返回手势/返回键与子页面里的返回按钮一致，反向播放进入时的过渡动画。
+    BackHandler(enabled = stage != SettingsStage.OVERVIEW) { stage = SettingsStage.OVERVIEW }
+
+    SideEffect { onFlowActiveChange(stage != SettingsStage.OVERVIEW) }
+    LaunchedEffect(stage) { onTopBarScrollReset() }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        AnimatedContent(
+            targetState = stage,
+            modifier = Modifier.fillMaxSize(),
+            // 与编辑页、更正页的阶段切换用同一套过渡，两个页面之间不会有风格差异。
+            transitionSpec = { mediaStageTransition(targetState.ordinal > initialState.ordinal) },
+            label = "settingsStage",
+        ) { current ->
+            when (current) {
+                SettingsStage.OVERVIEW ->
+                    SettingsOverviewStage(
+                        settings = settings,
+                        onShowMessage = onShowMessage,
+                        onOpenLicenses = { stage = SettingsStage.LICENSES },
+                    )
+                SettingsStage.LICENSES ->
+                    LicensesPage(
+                        onBack = { stage = SettingsStage.OVERVIEW },
+                        onShowMessage = onShowMessage,
+                    )
+            }
+        }
+    }
+}
+
+/** 设置列表：外观、时间、关于三组。 */
+@Composable
+private fun SettingsOverviewStage(
+    settings: AppSettingsState,
+    onShowMessage: (String) -> Unit,
+    onOpenLicenses: () -> Unit,
 ) {
     val context = LocalContext.current
     val appearanceItemCount = 4
-    val aboutItemCount = 6
+    val aboutItemCount = 7
     val systemDarkTheme =
         when (settings.themeMode) {
             AppThemeMode.SYSTEM -> isSystemInDarkTheme()
@@ -214,6 +282,7 @@ internal fun SettingsPage(
                     count = aboutItemCount,
                     icon = Icons.Rounded.Code,
                     headline = "GitHub 项目",
+                    supporting = "可从此仓库获取项目源代码",
                     onClick = { context.openExternalUrl(GITHUB_PROJECT_URL, onShowMessage) },
                 )
                 ExternalLinkItem(
@@ -224,15 +293,33 @@ internal fun SettingsPage(
                     supporting = "白隐Hakuin",
                     onClick = { context.openExternalUrl(GITHUB_PROFILE_URL, onShowMessage) },
                 )
-                ExternalLinkItem(
+                ExpressiveListItem(
                     index = 4,
+                    count = aboutItemCount,
+                    icon = Icons.Rounded.Balance,
+                    headline = "第三方开源许可",
+                    // 只报数量：这一项的价值是「点进去能看清单」，数量让人知道值不值得点。
+                    // 具体是哪些组件、各自什么许可证，子页面里逐条列清楚，这里再重复一遍
+                    // 只会把一行撑长。数量由清单长度算出，不写死，不会和实际依赖脱节。
+                    supporting = "${BundledThirdPartyEntries.size} 个组件",
+                    onClick = onOpenLicenses,
+                    trailing = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    },
+                )
+                ExternalLinkItem(
+                    index = 5,
                     count = aboutItemCount,
                     icon = Icons.Rounded.Feedback,
                     headline = "反馈和建议",
                     onClick = { context.openExternalUrl(FEEDBACK_URL, onShowMessage) },
                 )
                 ExternalLinkItem(
-                    index = 5,
+                    index = 6,
                     count = aboutItemCount,
                     icon = Icons.Rounded.SystemUpdate,
                     headline = "检查更新",

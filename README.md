@@ -56,4 +56,8 @@ Retimer 是一款用于修复媒体日期和文件时间戳的开源工具，拯
 
 ## 许可证
 
-本项目采用 [GNU General Public License v3.0 or later](LICENSE) 授权。
+Copyright (C) 2026 白隐Hakuin
+
+本项目采用 [GNU General Public License v3.0](LICENSE) 授权。
+
+应用内亦提供第三方组件的许可证清单（设置 → 关于 → 第三方开源许可），随 APK 一并分发。
