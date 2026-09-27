@@ -539,7 +539,11 @@ internal fun EditMediaPage(
     }
 
     if (picker.loading) {
-        MediaProgressDialog(progress = null, label = picker.loadingLabel)
+        MediaProgressDialog(progress = null, label = picker.loadingLabel, title = "正在读取")
+    }
+
+    if (writer.writing) {
+        MediaProgressDialog(progress = writer.writeProgress, label = writer.writeLabel, title = "正在写入")
     }
 
     if (writer.allFilesDialogVisible) {
