@@ -1,5 +1,6 @@
 package dev.hk256.retimer.ui
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -46,7 +47,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +86,7 @@ import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -225,6 +229,7 @@ internal fun EditMediaPage(
     val zoneId = remember(preferences.editZoneOffsetSeconds) { editZoneOf(preferences.editZoneOffsetSeconds) }
     val metadataReader = remember(zoneId) { MediaMetadataReader(context.contentResolver, zoneId) }
     val writer = rememberMediaWriteController(repository, mediaStoreUris, zoneId, preferences)
+    val scope = rememberCoroutineScope()
     var media by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     /** 文件里读到的日期：用来判断"文件里已存在的日期字段"和显示「当前」。 */
     var fileDates by remember { mutableStateOf<Map<String, Instant?>>(emptyMap()) }
@@ -380,11 +385,16 @@ internal fun EditMediaPage(
             stage = EditMediaStage.RESULT
             return
         }
-        val targets =
-            selected.map { row -> MediaWriteTarget(row.item, row.target!!, writer.mediaStoreUri(row.item)) }
-        writer.write(targets) { message ->
-            resultMessage = message
-            stage = EditMediaStage.RESULT
+        // 反查媒体条目地址是媒体库查询，放到 IO 线程；解析完再走写入链。
+        scope.launch {
+            val targets =
+                withContext(Dispatchers.IO) {
+                    selected.map { row -> MediaWriteTarget(row.item, row.target!!, writer.mediaStoreUri(row.item)) }
+                }
+            writer.write(targets) { message ->
+                resultMessage = message
+                stage = EditMediaStage.RESULT
+            }
         }
     }
 
@@ -445,12 +455,18 @@ internal fun EditMediaPage(
                     )
                 EditMediaStage.PREVIEW ->
                     {
-                        val previewRows =
-                            remember(rows, media) {
-                                val thumbnails =
+                        // 缩略图地址要反查媒体库（数据库查询），放在 IO 线程异步产出；
+                        // 解析出来之前用 null，卡片自己显示占位图标。
+                        val thumbnailUris by produceState<Map<String, Uri?>>(emptyMap(), media, writer) {
+                            value =
+                                withContext(Dispatchers.IO) {
                                     media.associate { item ->
                                         item.id to runCatching { writer.writableUri(item) }.getOrNull()
                                     }
+                                }
+                        }
+                        val previewRows =
+                            remember(rows, thumbnailUris) {
                                 rows.map { row ->
                                     MediaPreviewRow(
                                         id = row.item.id,
@@ -460,7 +476,7 @@ internal fun EditMediaPage(
                                         currentTime = row.item.metadataTime ?: row.fileDate,
                                         targetTime = row.target,
                                         included = row.included,
-                                        thumbnailUri = thumbnails[row.item.id],
+                                        thumbnailUri = thumbnailUris[row.item.id],
                                     )
                                 }
                             }
@@ -479,7 +495,7 @@ internal fun EditMediaPage(
                             onEditRow = { id -> editing = rows.firstOrNull { it.item.id == id } },
                             onPreviewRow = { id ->
                                 val item = media.firstOrNull { it.id == id }
-                                if (item != null && !context.openMediaPreview(item, writer.writableUri(item))) {
+                                if (item != null && !context.openMediaPreview(item, thumbnailUris[item.id] ?: repository.uriFor(item))) {
                                     previewMessage = "没有可以打开「${item.displayName}」的应用"
                                 }
                             },
