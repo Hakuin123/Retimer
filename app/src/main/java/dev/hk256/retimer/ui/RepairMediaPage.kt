@@ -413,7 +413,12 @@ internal fun RepairMediaPage(
             // 读取阶段还没有进度可报，按 0 显示，与进入分析后的进度条保持同一个组件。
             progress = if (analyzing) analysisProgress else 0f,
             label = if (analyzing) analysisLabel else picker.loadingLabel,
+            title = if (analyzing) "正在分析" else "正在读取",
         )
+    }
+
+    if (writer.writing) {
+        MediaProgressDialog(progress = writer.writeProgress, label = writer.writeLabel, title = "正在写入")
     }
 
     if (writer.allFilesDialogVisible) {
