@@ -43,6 +43,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -267,13 +268,17 @@ internal fun RepairMediaPage(
             return
         }
         // 反查一次并记下地址：申请写入授权和后面真正写入用的是同一批地址。
-        val targets =
-            selected.map { row ->
-                MediaWriteTarget(row.item, row.candidate.value!!, writer.mediaStoreUri(row.item))
+        scope.launch {
+            val targets =
+                withContext(Dispatchers.IO) {
+                    selected.map { row ->
+                        MediaWriteTarget(row.item, row.candidate.value!!, writer.mediaStoreUri(row.item))
+                    }
+                }
+            writer.write(targets) { message ->
+                resultMessage = message
+                stage = RepairStage.RESULT
             }
-        writer.write(targets) { message ->
-            resultMessage = message
-            stage = RepairStage.RESULT
         }
     }
 
@@ -324,13 +329,16 @@ internal fun RepairMediaPage(
                 RepairStage.RULES -> FilenameRuleStage(state = filenameRules)
                 RepairStage.PREVIEW ->
                     {
-                        val previewRows =
-                            remember(rows, media) {
-                                // 每个媒体可读的 content:// 地址，供缩略图加载。
-                                val thumbnails =
+                        val thumbnailUris by produceState<Map<String, android.net.Uri?>>(emptyMap(), media, writer) {
+                            value =
+                                withContext(Dispatchers.IO) {
                                     media.associate { item ->
                                         item.id to runCatching { writer.writableUri(item) }.getOrNull()
                                     }
+                                }
+                        }
+                        val previewRows =
+                            remember(rows, thumbnailUris) {
                                 rows.map { row ->
                                     MediaPreviewRow(
                                         id = row.item.id,
@@ -340,7 +348,7 @@ internal fun RepairMediaPage(
                                         currentTime = row.item.metadataTime ?: row.fileDate,
                                         targetTime = row.candidate.value,
                                         included = row.included,
-                                        thumbnailUri = thumbnails[row.item.id],
+                                        thumbnailUri = thumbnailUris[row.item.id],
                                     )
                                 }
                             }
@@ -359,7 +367,7 @@ internal fun RepairMediaPage(
                             onEditRow = { id -> editing = rows.firstOrNull { it.item.id == id } },
                             onPreviewRow = { id ->
                                 val item = media.firstOrNull { it.id == id }
-                                if (item != null && !context.openMediaPreview(item, writer.writableUri(item))) {
+                                if (item != null && !context.openMediaPreview(item, thumbnailUris[item.id] ?: repository.uriFor(item))) {
                                     previewMessage = "没有可以打开「${item.displayName}」的应用"
                                 }
                             },
