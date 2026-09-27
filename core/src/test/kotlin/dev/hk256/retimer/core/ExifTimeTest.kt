@@ -70,6 +70,75 @@ class ExifTimeTest {
     }
 
     @Test
+    fun rejectsInvalidDatesAndTimes() {
+        listOf(
+            "2024:02:31 13:45:59",
+            "2024:04:31 13:45:59",
+            "2023:02:29 13:45:59",
+            "1900:02:29 13:45:59",
+            "2024:01:00 13:45:59",
+            "2024:01:31 24:00:00",
+            "2024:01:31 13:60:00",
+            "2024:01:31 13:45:60",
+        ).forEach { value ->
+            assertNull(ExifTime.parse(value, fallback), value)
+            assertNull(ExifTime.parse(value, fallback, "Z", "123"), value)
+        }
+    }
+
+    @Test
+    fun acceptsLeapDays() {
+        listOf("2024", "2000").forEach { year ->
+            assertEquals(
+                Instant.parse("$year-02-29T13:45:59Z"),
+                ExifTime.parse("$year:02:29 13:45:59", fallback, "Z"),
+            )
+        }
+    }
+
+    @Test
+    fun parsesSubsecondsWithExplicitOffset() {
+        listOf(
+            "1" to 100_000_000,
+            "123" to 123_000_000,
+            "000001" to 1_000,
+            "123456789" to 123_456_789,
+            "1234567899" to 123_456_789,
+            " 042 " to 42_000_000,
+            "0" to 0,
+        ).forEach { (subseconds, nanos) ->
+            assertEquals(
+                Instant.parse("2024-01-31T04:45:59Z").plusNanos(nanos.toLong()),
+                ExifTime.parse("2024:01:31 13:45:59", fallback, "+09:00", subseconds),
+                subseconds,
+            )
+        }
+    }
+
+    @Test
+    fun parsesSubsecondsWithFallbackZone() {
+        assertEquals(
+            Instant.parse("2024-01-31T05:45:59.123Z"),
+            ExifTime.parse("2024:01:31 13:45:59", fallback, subseconds = "123"),
+        )
+        assertEquals(
+            Instant.parse("2024-01-31T05:45:59.123Z"),
+            ExifTime.parse("2024:01:31 13:45:59", fallback, "+99:00", "123"),
+        )
+    }
+
+    @Test
+    fun missingOrInvalidSubsecondsPreserveWholeSeconds() {
+        listOf(null, "", "  ", "abc", ".123", "-1", "+1", "1 2", "123456789x").forEach { subseconds ->
+            assertEquals(
+                Instant.parse("2024-01-31T13:45:59Z"),
+                ExifTime.parse("2024:01:31 13:45:59", fallback, "Z", subseconds),
+                subseconds,
+            )
+        }
+    }
+
+    @Test
     fun unparsableValueReturnsNull() {
         assertNull(ExifTime.parse("2024-01-31 13:45:59", fallback))
         assertNull(ExifTime.parse("not a date", fallback))

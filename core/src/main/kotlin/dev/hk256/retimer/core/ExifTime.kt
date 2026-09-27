@@ -5,6 +5,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
 import java.util.Locale
 
 /**
@@ -15,7 +16,9 @@ import java.util.Locale
  * 换了时区再读也不会漂；偏移缺失或写坏了才退回 [fallback]（一般是设备时区）。
  */
 object ExifTime {
-    private val formatter = DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss", Locale.US)
+    private val formatter =
+        DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss", Locale.US)
+            .withResolverStyle(ResolverStyle.STRICT)
 
     /**
      * 把一个 EXIF 日期时间字符串换算成 [Instant]；字符串不合法时返回 null。
@@ -26,8 +29,16 @@ object ExifTime {
         value: String,
         fallback: ZoneId,
         offset: String? = null,
+        subseconds: String? = null,
     ): Instant? = runCatching {
-        val local = LocalDateTime.parse(value, formatter)
+        val nanos =
+            subseconds
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it.all { char -> char in '0'..'9' } }
+                ?.take(9)
+                ?.padEnd(9, '0')
+                ?.toIntOrNull() ?: 0
+        val local = LocalDateTime.parse(value, formatter).withNano(nanos)
         val zoneOffset =
             offset
                 ?.trim()
