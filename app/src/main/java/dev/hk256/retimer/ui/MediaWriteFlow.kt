@@ -28,6 +28,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -91,6 +92,18 @@ internal class MediaWriteController(
 
     /** 请求「所有文件访问权限」前的说明弹窗。 */
     var allFilesDialogVisible by mutableStateOf(false)
+        private set
+
+    /** 是否正在批量写入（EXIF 及可选的媒体日期/文件修改时间）。 */
+    var writing by mutableStateOf(false)
+        private set
+
+    /** 写入进度：已完成项数 / 总项数。 */
+    var writeProgress by mutableFloatStateOf(0f)
+        private set
+
+    /** 正在写入的文件名，显示在进度对话框里。 */
+    var writeLabel by mutableStateOf("")
         private set
 
     private var pendingTargets: List<MediaWriteTarget> = emptyList()
@@ -226,32 +239,44 @@ internal class MediaWriteController(
                 uriProvider = { item -> uriById[item.id] ?: repository.uriFor(item) },
                 zoneId = zoneId,
             )
-        val results =
-            withContext(Dispatchers.IO) {
-                targets.map { target ->
-                    writer.write(target.item, target.target, EditTargets(fileModifiedTime = syncModified))
-                }
-            }
-        // 只有确实写失败的项目才值得提示来源限制，避免"已经写好了却说不允许写入"。
-        val failedItems =
-            targets.filterIndexed { index, _ -> results[index] is ProcessingResult.Failed }.map { it.item }
-        val reasons =
-            results
-                .mapNotNull { result ->
-                    when (result) {
-                        is ProcessingResult.Partial -> result.reason
-                        is ProcessingResult.Failed -> result.reason
-                        is ProcessingResult.Skipped -> result.reason
-                        else -> null
+        // 大批量写入（含每项最多 1.5 秒的图库轮询）可能持续很久，把进度暴露给界面。
+        writing = true
+        writeProgress = 0f
+        try {
+            val results =
+                withContext(Dispatchers.IO) {
+                    targets.mapIndexed { index, target ->
+                        writeLabel = target.item.displayName
+                        val result = writer.write(target.item, target.target, EditTargets(fileModifiedTime = syncModified))
+                        writeProgress = (index + 1).toFloat() / targets.size
+                        result
                     }
                 }
-                .distinct()
-                .take(3)
-        return listOfNotNull(
-            results.summarize(),
-            reasons.takeIf { it.isNotEmpty() }?.joinToString("；"),
-            pickerReadOnlyHint(failedItems),
-        ).joinToString("\n\n")
+            // 只有确实写失败的项目才值得提示来源限制，避免"已经写好了却说不允许写入"。
+            val failedItems =
+                targets.filterIndexed { index, _ -> results[index] is ProcessingResult.Failed }.map { it.item }
+            val reasons =
+                results
+                    .mapNotNull { result ->
+                        when (result) {
+                            is ProcessingResult.Partial -> result.reason
+                            is ProcessingResult.Failed -> result.reason
+                            is ProcessingResult.Skipped -> result.reason
+                            else -> null
+                        }
+                    }
+                    .distinct()
+                    .take(3)
+            return listOfNotNull(
+                results.summarize(),
+                reasons.takeIf { it.isNotEmpty() }?.joinToString("；"),
+                withContext(Dispatchers.IO) { pickerReadOnlyHint(failedItems) },
+            ).joinToString("\n\n")
+        } finally {
+            writing = false
+            writeProgress = 0f
+            writeLabel = ""
+        }
     }
 
     /** 相册选择器只授予读取权限：反查不回媒体库条目的项目无法写入，需要给用户一个明确的解释。 */

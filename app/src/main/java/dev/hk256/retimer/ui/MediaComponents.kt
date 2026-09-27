@@ -755,11 +755,15 @@ internal fun MediaSourceSheet(
  * [progress] 为 null 时显示不确定进度（拿不到总量时用）。
  */
 @Composable
-internal fun MediaProgressDialog(progress: Float?, label: String) {
+internal fun MediaProgressDialog(
+    progress: Float?,
+    label: String,
+    title: String = "正在分析",
+) {
     AlertDialog(
         onDismissRequest = {},
         confirmButton = {},
-        title = { Text("正在分析", style = AppTypeScale.dialogTitle) },
+        title = { Text(title, style = AppTypeScale.dialogTitle) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (progress == null) {
