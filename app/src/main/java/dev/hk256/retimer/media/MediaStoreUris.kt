@@ -56,33 +56,100 @@ class MediaStoreUris(context: Context) {
             uri.pathSegments.firstOrNull() == PICKER_SEGMENT
 
     /**
-     * 取媒体库里的真实文件名。
+     * 读拍摄日期、真实文件名这类元数据时要查的地址，按可靠程度排好。
      *
-     * photo picker 交给应用的是一份系统内部副本，它的 DISPLAY_NAME 和 `_data`
-     * 都指向那份副本（形如 `40.jpg`），不是原始文件名；反查回媒体条目后要用
-     * 媒体库里的名字，否则文件名解析、"打开方式"里显示的都会是这串编号。
+     * 为什么不复用 [resolve]：那条路要把地址换成 images/video 集合的媒体条目地址（写入授权
+     * 只认这种形式），途中用到「按大小 + 拍摄时间 + 宽高」的启发式匹配；读元数据不需要这么强的
+     * 地址，直接查这一行更好——不然一次启发式失败会把日期也一起丢掉。
+     *
+     * 三种地址各有所长：
+     * 1. [MediaStore.getMediaUri] 的等价地址（SAF 文档地址）：它会把应用对该文档地址已有的
+     *    访问权限一并带过来（见其说明），所以即使没有「照片和视频」权限也能读这一行；
+     * 2. [resolve] 的结果：唯一能给出媒体条目地址的；
+     * 3. 原始地址：相册选择器的地址本身就能读出拍摄日期（picker 的列白名单里有 DATE_TAKEN）。
+     *
+     * [GalleryColumnSource.nameTrusted] 说明这个地址给出的文件名能不能信：相册选择器的文件名是
+     * `PickerDbFacade#getDisplayNameSql` 合成的 `<媒体id>.<扩展名>`，拿它当文件名等于把 `41.mp4`
+     * 显示给用户，所以只能从它那里取日期，不能取名字。
      */
-    fun displayNameFor(raw: Uri?, fallback: String): String {
-        val picker = raw?.takeIf(::isPickerUri) ?: return fallback
-        val item = pickerUriToMediaItemUri(picker) ?: return fallback
-        return queryString(item, MediaStore.MediaColumns.DISPLAY_NAME)?.takeIf { it.isNotBlank() } ?: fallback
+    fun gallerySources(raw: Uri?): List<GalleryColumnSource> {
+        val uri = raw ?: return emptyList()
+        val picker = isPickerUri(uri)
+        val resolved = resolve(uri)
+        val sources = mutableListOf<GalleryColumnSource>()
+        if (!picker) {
+            runCatching { MediaStore.getMediaUri(context, uri) }.getOrNull()
+                ?.let { sources += GalleryColumnSource(it, nameTrusted = true) }
+        }
+        resolved?.let { sources += GalleryColumnSource(it, nameTrusted = true) }
+        if (picker) {
+            resolved?.let { sources += GalleryColumnSource(it, nameTrusted = false) }
+            sources += GalleryColumnSource(uri, nameTrusted = false)
+        } else {
+            sources += GalleryColumnSource(uri, nameTrusted = true)
+        }
+        return sources.distinctBy { it.uri }
     }
 
     /**
      * photo picker 的 URI 只授予读取权限，系统也没有提供它到媒体库条目的转换
      * （[MediaStore.getMediaUri] 只支持 SAF 的文档 URI），所以它根本不能用于请求写入授权。
      *
-     * 但它允许查询 `_data` 与 [_size]/[MediaStore.MediaColumns.DATE_TAKEN] 等列：
-     * 先看 `_data` 能否直接对应媒体库条目（部分设备不会做脱敏），
-     * 否则用「大小 + 拍摄时间 + 类型 + 宽高」反查唯一匹配的条目。
-     * 只要匹配结果不唯一就放弃，避免把日期写到别的文件上。
+     * 三条线索按可靠程度依次试：
+     * 1. `_data`：本地媒体上它指向真实路径（部分设备会脱敏，就跳过）；
+     * 2. 文件名里的媒体 id：picker 给的文件名是合成的 `<媒体id>.<扩展名>`
+     *    （`PickerDbFacade#getDisplayNameSql` 用 `IFNULL(cloud_id, local_id)` 拼出来），
+     *    本地媒体上这个 id 就是媒体库行号——**这是最稳的一条**，因为它不依赖任何易变的列；
+     * 3. 按「大小 + 拍摄时间 + 类型 + 宽高」反查唯一匹配的条目（需要 picker 缓存与媒体库一致，
+     *    文件被改过之后不一定还对得上）。
+     *
+     * 三条线索都要再回媒体库核对一遍（大小、类型、行号存在），宁可放弃也不改错文件。
+     * `_data` 与文件名哪条先成功就用哪条，不用大小判断，免得把两条独立线索纠缠在一起。
      */
     private fun pickerUriToMediaItemUri(uri: Uri): Uri? {
-        queryString(uri, MediaStore.MediaColumns.DATA)?.let { path ->
-            mediaItemUriForPath(path)?.let { return it }
-        }
+        queryString(uri, MediaStore.MediaColumns.DATA)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { path -> mediaItemUriForPath(path)?.let { return it } }
+        pickerMediaId(uri)?.let { return it }
         return mediaItemUriForPickerColumns(uri)
     }
+
+    /**
+     * 用 picker 文件名里的媒体 id 找回媒体库条目。
+     *
+     * 媒体 id 可能是云媒体提供方给的 id（非数字），那种情况的文件不走媒体库，放弃。
+     * 找回来的条目必须与 picker 报的大小、类型一致：名字里的数字恰好是别的媒体时不能认。
+     */
+    private fun pickerMediaId(uri: Uri): Uri? {
+        val id = queryString(uri, MediaStore.MediaColumns.DISPLAY_NAME)?.substringBefore('.')?.toLongOrNull()
+            ?: return null
+        val mime = queryString(uri, MediaStore.MediaColumns.MIME_TYPE) ?: return null
+        val size = queryLong(uri, MediaStore.MediaColumns.SIZE) ?: return null
+        return mediaItemUriForId(id, mime, size)
+    }
+
+    /** 按行号取媒体条目地址，并核对类型与大小确实对得上。 */
+    private fun mediaItemUriForId(id: Long, mime: String, size: Long): Uri? =
+        runCatching {
+            val collection =
+                when {
+                    mime.startsWith("image/", ignoreCase = true) -> IMAGES_SEGMENT
+                    mime.startsWith("video/", ignoreCase = true) -> VIDEO_SEGMENT
+                    mime.startsWith("audio/", ignoreCase = true) -> AUDIO_SEGMENT
+                    else -> return@runCatching null
+                }
+            resolver.query(
+                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL),
+                arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.MEDIA_TYPE),
+                "${MediaStore.Files.FileColumns._ID} = ? AND ${MediaStore.MediaColumns.SIZE} = ?",
+                arrayOf(id.toString(), size.toString()),
+                null,
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                if (mediaCollectionFor(cursor.getInt(1)) != collection) return@use null
+                mediaItemUri(MediaStore.VOLUME_EXTERNAL, collection, cursor.getLong(0))
+            }
+        }.getOrNull()
 
     private fun mediaItemUriForPickerColumns(uri: Uri): Uri? {
         val info = pickerItemInfo(uri) ?: return null
@@ -200,6 +267,9 @@ class MediaStoreUris(context: Context) {
 
     private fun queryString(uri: Uri, column: String): String? = queryValue(uri, column) { it.getString(0) }
 
+    private fun queryLong(uri: Uri, column: String): Long? =
+        queryValue(uri, column) { if (it.isNull(0)) null else it.getLong(0) }
+
     private fun queryInt(uri: Uri, column: String): Int? =
         queryValue(uri, column) { if (it.isNull(0)) null else it.getInt(0) }
 
@@ -245,6 +315,14 @@ class MediaStoreUris(context: Context) {
 private const val MEDIA_ITEM_SEGMENT_COUNT = 4
 private const val MEDIA_SEGMENT = "media"
 private val MEDIA_COLLECTIONS = setOf("images", "video", "audio")
+
+/**
+ * 一个可以查媒体库列的地址。
+ *
+ * [nameTrusted] 为 false 时只能从它取日期等列，不能取文件名：相册选择器给的文件名是合成的
+ * `<媒体id>.<扩展名>`，不是真实文件名。
+ */
+data class GalleryColumnSource(val uri: Uri, val nameTrusted: Boolean)
 
 /**
  * 是否是可以直接交给 [MediaStore.createWriteRequest] 的媒体条目 URI，

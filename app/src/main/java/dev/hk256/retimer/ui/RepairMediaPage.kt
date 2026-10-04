@@ -112,7 +112,7 @@ private fun RepairSource.info(): RepairSourceInfo =
             RepairSourceInfo(
                 icon = Icons.Rounded.PhotoCameraBack,
                 title = "使用元数据更正时间",
-                description = "读取照片 EXIF 中的拍摄日期作为候选值（暂不支持视频）",
+                description = "读取照片 EXIF 或视频容器中的拍摄日期作为候选值；文件里没有日期时改用图库记录的拍摄日期",
             )
         RepairSource.FILENAME ->
             RepairSourceInfo(
@@ -144,7 +144,7 @@ internal fun RepairMediaPage(
     // 墙上时钟的解释时区：设置里选了固定偏移就用它，否则跟随设备。
     // 文件名里的时间、EXIF 里没写偏移的时间都按它解释。
     val zoneId = remember(preferences.editZoneOffsetSeconds) { editZoneOf(preferences.editZoneOffsetSeconds) }
-    val metadataReader = remember(zoneId) { MediaMetadataReader(context.contentResolver, zoneId) }
+    val metadataReader = remember(zoneId) { MediaMetadataReader(context, zoneId) }
     val parser = remember(zoneId) { FilenameDateParser(zoneId) }
     val writer = rememberMediaWriteController(repository, mediaStoreUris, zoneId, preferences)
     val scope = rememberCoroutineScope()
@@ -184,14 +184,22 @@ internal fun RepairMediaPage(
                 currentMedia.mapIndexed { index, item ->
                     analysisProgress = (index + 1).toFloat() / currentMedia.size
                     analysisLabel = item.displayName
-                    val metadata = metadataReader.readImageTime(repository.uriFor(item))
+                    val metadata = metadataReader.readTime(item, repository.uriFor(item))
                     val candidate =
                         when (source) {
-                            RepairSource.METADATA ->
-                                DateCandidate(
-                                    value = metadata,
-                                    reason = if (metadata != null) "元数据中的拍摄日期" else "元数据中没有日期",
-                                )
+                            // 文件里没有日期时退回图库记录（MediaStore 的拍摄日期，也就是"保存日期"）：
+                            // 视频容器和一部分图片本来就不写日期，而图库那一格往往是下载/导入时记下的
+                            // 真实时间。候选值和「当前」列的口径保持一致，才不会有"图库明明有日期，
+                            // 应用却说没有"的观感。
+                            RepairSource.METADATA -> {
+                                val gallery = item.metadataTime
+                                when {
+                                    metadata != null -> DateCandidate(metadata, "元数据中的拍摄日期")
+                                    gallery != null ->
+                                        DateCandidate(gallery, "图库记录的拍摄日期（文件中没有日期）")
+                                    else -> DateCandidate(null, "元数据中没有日期")
+                                }
+                            }
                             RepairSource.FILENAME ->
                                 parser
                                     .findBestMatch(item.displayName, filenameRules.settings.enabledRules)

@@ -40,11 +40,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import dev.hk256.retimer.core.EditTargets
 import dev.hk256.retimer.core.MediaItem
+import dev.hk256.retimer.core.MediaKind
 import dev.hk256.retimer.core.ProcessingResult
 import dev.hk256.retimer.data.UserPreferences
 import dev.hk256.retimer.media.ExifImageDateWriter
 import dev.hk256.retimer.media.MediaStoreRepository
 import dev.hk256.retimer.media.MediaStoreUris
+import dev.hk256.retimer.media.VideoDateWriter
 import dev.hk256.retimer.ui.theme.AppMotion
 import java.time.Instant
 import java.time.ZoneId
@@ -233,14 +235,22 @@ internal class MediaWriteController(
         }
     }
 
-    /** 把目标时间写进 EXIF（及可选的媒体日期/文件修改时间），并汇总结果文案。 */
+    /** 把目标时间写进文件元数据（及可选的媒体日期/文件修改时间），并汇总结果文案。 */
     private suspend fun writeTargets(targets: List<MediaWriteTarget>): String {
         val uriById = targets.associate { it.item.id to it.uri }
-        val writer =
+        val uriProvider: (MediaItem) -> Uri = { item -> uriById[item.id] ?: repository.uriFor(item) }
+        // 图片写 EXIF，视频改容器里的拍摄时间（见 VideoDateWriter）。两者共用同一套
+        // 权限申请、批量授权与结果汇总，页面只关心「写了什么、结果如何」。
+        val imageWriter =
             ExifImageDateWriter(
                 contentResolver = context.contentResolver,
-                uriProvider = { item -> uriById[item.id] ?: repository.uriFor(item) },
+                uriProvider = uriProvider,
                 zoneId = zoneId,
+            )
+        val videoWriter =
+            VideoDateWriter(
+                contentResolver = context.contentResolver,
+                uriProvider = uriProvider,
             )
         // 大批量写入（含每项最多 1.5 秒的图库轮询）可能持续很久，把进度暴露给界面。
         writing = true
@@ -250,7 +260,12 @@ internal class MediaWriteController(
                 withContext(Dispatchers.IO) {
                     targets.mapIndexed { index, target ->
                         writeLabel = target.item.displayName
-                        val result = writer.write(target.item, target.target, EditTargets(fileModifiedTime = syncModified))
+                        val editTargets = EditTargets(fileModifiedTime = syncModified)
+                        val result =
+                            when (target.item.kind) {
+                                MediaKind.IMAGE -> imageWriter.write(target.item, target.target, editTargets)
+                                MediaKind.VIDEO -> videoWriter.write(target.item, target.target, editTargets)
+                            }
                         writeProgress = (index + 1).toFloat() / targets.size
                         result
                     }
@@ -360,6 +375,17 @@ internal class MediaPicker(
     internal var visualLauncher: ActivityResultLauncher<PickVisualMediaRequest>? = null
     internal var documentLauncher: ActivityResultLauncher<Array<String>>? = null
     internal var treeLauncher: ActivityResultLauncher<Uri?>? = null
+    internal var readMediaPermissionLauncher: ActivityResultLauncher<Array<String>>? = null
+
+    /**
+     * 是否已经为这次会话申请过读取媒体权限。
+     *
+     * 反查媒体库信息（拍摄日期、真实路径）需要它；用户拒绝过就不再弹，只当少了几列信息。
+     */
+    private var libraryAccessRequested = false
+
+    /** 等权限结果期间挂起的动作（继续读所选媒体）。 */
+    private var pendingAfterPermission: (() -> Unit)? = null
 
     /** 是否正在读取所选媒体。 */
     var loading by mutableStateOf(false)
@@ -390,8 +416,39 @@ internal class MediaPicker(
         start(uri = uri, uris = emptyList(), label = "正在读取所选目录…")
     }
 
+    /** 这次选择是否走 SAF（文件夹，或含非相册选择器地址的文件），也就是是否要申请读媒体库。 */
+    private fun needsMediaLibraryAccess(uri: Uri?, uris: List<Uri>): Boolean =
+        uri != null || uris.any { !mediaStoreUris.isPickerUri(it) }
+
+    /** 用户在读取媒体权限弹窗里选完之后继续之前挂起的读取。 */
+    internal fun onReadPermissionResult() {
+        val pending = pendingAfterPermission
+        pendingAfterPermission = null
+        // 无论同意与否都继续：同意之后反查媒体库就能读到拍摄日期，拒绝也不该卡住选媒体。
+        pending?.invoke()
+    }
+
+    /**
+     * 反查媒体库补全信息（拍摄日期、真实文件名、真实路径）。
+     *
+     * 查哪些地址、哪个地址的文件名能信，由 [MediaStoreUris.gallerySources] 决定（它按可靠
+     * 程度排好）：相册选择器的地址能给出拍摄日期，但文件名是合成的 `<媒体id>.<扩展名>`
+     * （`PickerDbFacade#getDisplayNameSql`），不能当文件名用。
+     */
+    private fun enrichFromMediaLibrary(item: MediaItem): MediaItem =
+        repository.enrichFromMediaItem(item, mediaStoreUris.gallerySources(repository.uriFor(item)))
+
     private fun start(uri: Uri?, uris: List<Uri>, label: String) {
         if (uri == null && uris.isEmpty()) return
+        // 「选择文件」「选择文件夹」拿到的是 SAF 地址：拍摄日期只存在于媒体库记录里，
+        // 而读媒体库需要权限（相册选择器的地址自带一次性授权，不需要）。
+        // 用户拒绝过就直接往下走，只当少了几列信息，不再反复弹窗。
+        if (!hasReadMediaAccess(context) && !libraryAccessRequested && needsMediaLibraryAccess(uri, uris)) {
+            libraryAccessRequested = true
+            pendingAfterPermission = { start(uri, uris, label) }
+            checkNotNull(readMediaPermissionLauncher).launch(readMediaPermissions())
+            return
+        }
         scope.launch {
             loading = true
             loadingLabel = label
@@ -405,15 +462,27 @@ internal class MediaPicker(
                                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                                 )
                             }
-                            repository.mediaFromTree(uri)
+                            // 文件夹里的条目同样反查一次媒体库：SAF 的文档 URI 上查不到拍摄日期，
+                            // 而界面要靠它显示「当前」时间、按元数据取候选值。
+                            repository.mediaFromTree(uri).map(::enrichFromMediaLibrary)
                         } else {
-                            uris.mapNotNull(repository::mediaFromUri).map { item ->
-                                // 相册选择器给的地址上文件名是系统内部副本的名字，能查到就用媒体库里的原名。
-                                item.copy(
-                                    displayName =
-                                        mediaStoreUris.displayNameFor(repository.uriFor(item), item.displayName),
-                                )
+                            uris.forEach { selected ->
+                                // SAF 的文档 URI 上查不到拍摄日期，要先用 MediaStore.getMediaUri 换成
+                                // 媒体库条目地址才行；而那个转换要求应用持有该文档地址的持久授权
+                                // （见 MediaStore#getMediaUri 的说明），所以这里补上。
+                                // 相册选择器的地址本身就能读到拍摄日期，也不需要（不允许）持久化。
+                                if (!mediaStoreUris.isPickerUri(selected)) {
+                                    runCatching {
+                                        context.contentResolver.takePersistableUriPermission(
+                                            selected,
+                                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                                        )
+                                    }
+                                }
                             }
+                            // 相册选择器与「选择文件」都走这里：后者的 SAF 文档 URI 读不到拍摄日期，
+                            // 相册选择器的文件名又是系统内部副本的名字，统一由媒体库记录补全。
+                            uris.mapNotNull(repository::mediaFromUri).map(::enrichFromMediaLibrary)
                         }
                     }
                 onLoaded(loaded)
@@ -454,6 +523,10 @@ internal fun rememberMediaPicker(
     picker.treeLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) picker.loadTree(uri)
+        }
+    picker.readMediaPermissionLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            picker.onReadPermissionResult()
         }
     return picker
 }

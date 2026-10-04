@@ -231,7 +231,7 @@ internal fun EditMediaPage(
     val preferences = remember { UserPreferences(context) }
     // 墙上时钟的解释时区：设置里选了固定偏移就用它，否则跟随设备。
     val zoneId = remember(preferences.editZoneOffsetSeconds) { editZoneOf(preferences.editZoneOffsetSeconds) }
-    val metadataReader = remember(zoneId) { MediaMetadataReader(context.contentResolver, zoneId) }
+    val metadataReader = remember(zoneId) { MediaMetadataReader(context, zoneId) }
     val writer = rememberMediaWriteController(repository, mediaStoreUris, zoneId, preferences)
     val scope = rememberCoroutineScope()
     var media by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
@@ -277,7 +277,7 @@ internal fun EditMediaPage(
             // 读一遍文件里的日期：既作为「当前」显示，也用来判断文件里是否已经写了日期。
             val dates =
                 withContext(Dispatchers.IO) {
-                    loaded.associate { item -> item.id to metadataReader.readImageTime(repository.uriFor(item)) }
+                    loaded.associate { item -> item.id to metadataReader.readTime(item, repository.uriFor(item)) }
                 }
             fileDates = if (append) fileDates + dates else dates
             // 追加时保留已选媒体（同一项只留一份），已填好的目标时间也不动。
