@@ -45,7 +45,9 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -73,6 +75,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import dev.hk256.retimer.BuildConfig
+import dev.hk256.retimer.core.ExifDateField
 import dev.hk256.retimer.data.AppLanguage
 import dev.hk256.retimer.data.AppSettingsState
 import dev.hk256.retimer.data.AppThemeColorMode
@@ -248,12 +251,19 @@ private fun SettingsOverviewStage(
         item { Spacer(Modifier.height(24.dp)) }
         item { SettingsSectionTitle("时间") }
         item {
+            val timeItemCount = 2
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 EditZoneSettingItem(
                     index = 0,
-                    count = 1,
+                    count = timeItemCount,
                     selected = settings.editZoneOffsetSeconds,
                     onSelect = settings::updateEditZoneOffsetSeconds,
+                )
+                ExifDateFieldsSettingItem(
+                    index = 1,
+                    count = timeItemCount,
+                    selected = settings.exifDateFields,
+                    onSelect = settings::updateExifDateFields,
                 )
             }
         }
@@ -518,6 +528,140 @@ private fun editZoneOptionLabel(offsetSeconds: Int?): String =
             val restMinutes = minutes % 60
             "UTC$sign${hours.toString().padStart(2, '0')}:${restMinutes.toString().padStart(2, '0')}"
         }
+    }
+
+/** 「修改的 EXIF 时间字段」设置项：点开对话框多选要写入图片的 EXIF 日期字段。 */
+@Composable
+private fun ExifDateFieldsSettingItem(
+    index: Int,
+    count: Int,
+    selected: Set<ExifDateField>,
+    onSelect: (Set<ExifDateField>) -> Unit,
+) {
+    var dialogOpen by remember { mutableStateOf(false) }
+    ExpressiveListItem(
+        index = index,
+        count = count,
+        icon = Icons.Rounded.Tune,
+        headline = "修改的 EXIF 时间字段",
+        supporting = exifDateFieldsLabel(selected),
+        onClick = { dialogOpen = true },
+    )
+    if (dialogOpen) {
+        ExifDateFieldsDialog(
+            selected = selected,
+            onDismiss = { dialogOpen = false },
+            onSelect = {
+                dialogOpen = false
+                onSelect(it)
+            },
+        )
+    }
+}
+
+/** 多选图片 EXIF 写入字段的对话框；要求至少保留一个字段，避免写入变成空操作。 */
+@Composable
+private fun ExifDateFieldsDialog(
+    selected: Set<ExifDateField>,
+    onDismiss: () -> Unit,
+    onSelect: (Set<ExifDateField>) -> Unit,
+) {
+    var draft by remember { mutableStateOf(selected) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("修改的 EXIF 时间字段", style = AppTypeScale.dialogTitle) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                ExifDateField.entries.forEach { field ->
+                    val checked = field in draft
+                    ExifFieldChoiceRow(
+                        title = field.exifTagName(),
+                        description = field.description(),
+                        checked = checked,
+                        onToggle = {
+                            draft = if (checked) draft - field else draft + field
+                            error = null
+                        },
+                    )
+                }
+                error?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    if (draft.isEmpty()) {
+                        error = "至少选择一个 EXIF 时间字段"
+                    } else {
+                        onSelect(draft)
+                    }
+                },
+            ) {
+                Text("确定", style = MaterialTheme.typography.labelLarge)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", style = MaterialTheme.typography.labelLarge) }
+        },
+    )
+}
+
+/** 对话框里的一个多选行：整行可点，前面一个复选框，右侧展示字段名与用途说明。 */
+@Composable
+private fun ExifFieldChoiceRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onToggle: () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clip(MaterialTheme.shapes.small)
+                .clickable(onClick = onToggle)
+                .padding(vertical = 4.dp),
+    ) {
+        Checkbox(checked = checked, onCheckedChange = { onToggle() })
+        Column(modifier = Modifier.padding(end = 8.dp)) {
+            Text(text = title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** 按固定顺序拼接当前选中的 EXIF 字段名，避免 Set 遍历顺序导致文案跳动。 */
+private fun exifDateFieldsLabel(fields: Set<ExifDateField>): String =
+    ExifDateField.entries
+        .filter { it in fields }
+        .joinToString("、") { it.exifTagName() }
+
+private fun ExifDateField.exifTagName(): String =
+    when (this) {
+        ExifDateField.DATETIME_ORIGINAL -> "DateTimeOriginal"
+        ExifDateField.DATETIME_DIGITIZED -> "DateTimeDigitized"
+        ExifDateField.DATETIME -> "DateTime"
+    }
+
+private fun ExifDateField.description(): String =
+    when (this) {
+        ExifDateField.DATETIME_ORIGINAL -> "拍摄时间（多数图库优先读取）"
+        ExifDateField.DATETIME_DIGITIZED -> "数字化时间"
+        ExifDateField.DATETIME -> "文件修改时间"
     }
 
 @Composable

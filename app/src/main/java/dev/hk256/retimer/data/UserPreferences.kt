@@ -10,6 +10,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
+import dev.hk256.retimer.core.EditTargets
+import dev.hk256.retimer.core.ExifDateField
 import dev.hk256.retimer.core.FilenameRule
 import dev.hk256.retimer.core.FilenameRuleSettings
 import org.json.JSONArray
@@ -119,6 +121,21 @@ class UserPreferences(context: Context) {
             }
         }
 
+    /** 写入图片 EXIF 时修改哪些日期时间字段；存盘异常或为空时退回默认全选。 */
+    var exifDateFields: Set<ExifDateField>
+        get() =
+            preferences.getStringSet(KEY_EXIF_DATE_FIELDS, null)
+                ?.mapNotNull { stored -> runCatching { ExifDateField.valueOf(stored) }.getOrNull() }
+                ?.toSet()
+                ?.takeIf { it.isNotEmpty() }
+                ?: EditTargets.DefaultExifDateFields
+        set(value) {
+            val normalized = value.ifEmpty { EditTargets.DefaultExifDateFields }
+            preferences.edit {
+                putStringSet(KEY_EXIF_DATE_FIELDS, normalized.mapTo(mutableSetOf()) { it.name })
+            }
+        }
+
     private companion object {
         const val PREFERENCES_NAME = "media_time_fixer"
         const val KEY_SYNC_FILE_MODIFIED_TIME = "advanced.sync_file_modified_time"
@@ -129,6 +146,7 @@ class UserPreferences(context: Context) {
         const val KEY_HIDE_UNSELECTED_NAV_LABELS = "appearance.hide_unselected_nav_labels"
         const val KEY_FILENAME_RULE_SETTINGS = "filename.rule_settings"
         const val KEY_EDIT_ZONE_OFFSET_SECONDS = "timezone.edit_zone_offset_seconds"
+        const val KEY_EXIF_DATE_FIELDS = "exif.date_fields"
 
         // ZoneOffset 允许的范围是 ±18 小时；界面上可填 −12:00…+14:00 内 15 分钟倍数的偏移，
         // 存盘值超界按未设置处理。
@@ -229,6 +247,9 @@ class AppSettingsState(preferences: UserPreferences) {
     var editZoneOffsetSeconds by mutableStateOf(preferences.editZoneOffsetSeconds)
         private set
 
+    var exifDateFields by mutableStateOf(preferences.exifDateFields)
+        private set
+
     fun updateThemeMode(value: AppThemeMode) {
         themeMode = value
         preferences.themeMode = value
@@ -252,6 +273,12 @@ class AppSettingsState(preferences: UserPreferences) {
     fun updateEditZoneOffsetSeconds(value: Int?) {
         editZoneOffsetSeconds = value
         preferences.editZoneOffsetSeconds = value
+    }
+
+    fun updateExifDateFields(value: Set<ExifDateField>) {
+        val normalized = value.ifEmpty { EditTargets.DefaultExifDateFields }
+        exifDateFields = normalized
+        preferences.exifDateFields = normalized
     }
 }
 

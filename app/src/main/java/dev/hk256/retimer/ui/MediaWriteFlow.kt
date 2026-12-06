@@ -242,6 +242,8 @@ internal class MediaWriteController(
                 uriProvider = { item -> uriById[item.id] ?: repository.uriFor(item) },
                 zoneId = zoneId,
             )
+        // 批量开始前拍一份当前设置快照，避免写入中途配置变化导致同一批文件写入字段不一致。
+        val exifDateFields = preferences.exifDateFields
         // 大批量写入（含每项最多 1.5 秒的图库轮询）可能持续很久，把进度暴露给界面。
         writing = true
         writeProgress = 0f
@@ -250,7 +252,15 @@ internal class MediaWriteController(
                 withContext(Dispatchers.IO) {
                     targets.mapIndexed { index, target ->
                         writeLabel = target.item.displayName
-                        val result = writer.write(target.item, target.target, EditTargets(fileModifiedTime = syncModified))
+                        val result =
+                            writer.write(
+                                target.item,
+                                target.target,
+                                EditTargets(
+                                    fileModifiedTime = syncModified,
+                                    exifDateFields = exifDateFields,
+                                ),
+                            )
                         writeProgress = (index + 1).toFloat() / targets.size
                         result
                     }

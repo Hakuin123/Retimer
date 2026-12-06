@@ -9,6 +9,7 @@ import android.content.ContentValues
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import dev.hk256.retimer.core.EditTargets
+import dev.hk256.retimer.core.ExifDateField
 import dev.hk256.retimer.core.MediaDateWriter
 import dev.hk256.retimer.core.MediaItem
 import dev.hk256.retimer.core.MediaKind
@@ -43,20 +44,20 @@ class ExifImageDateWriter(
             // 偏移跟着解释时区一起写：之后（包括本应用自己）再读时按它还原真实时刻，
             // 不再依赖读取设备的时区。
             val offset = offsetFormatter.format(localTarget)
+            val fields = targets.exifDateFields.ifEmpty { EditTargets.DefaultExifDateFields }
             contentResolver.openFileDescriptor(uri, "rw")?.use { descriptor ->
                 val exif = ExifInterface(descriptor.fileDescriptor)
-                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, date)
-                exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, date)
-                exif.setAttribute(ExifInterface.TAG_DATETIME, date)
-                exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, offset)
-                exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, offset)
-                exif.setAttribute(ExifInterface.TAG_OFFSET_TIME, offset)
+                // 只改选中的时间标签及各自成对的偏移标签，避免未选中的时间与新偏移错配。
+                fields.forEach { field ->
+                    exif.setAttribute(field.dateTag(), date)
+                    exif.setAttribute(field.offsetTag(), offset)
+                }
                 exif.saveAttributes()
             } ?: return ProcessingResult.Failed("无法打开媒体写入描述符")
 
             val verified = contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
                 val exif = ExifInterface(descriptor.fileDescriptor)
-                exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL) == date
+                fields.all { field -> exif.getAttribute(field.dateTag()) == date }
             } == true
             if (!verified) return ProcessingResult.Failed("写入后校验失败")
 
@@ -136,6 +137,19 @@ class ExifImageDateWriter(
             }
         }.getOrNull()
     }
+    private fun ExifDateField.dateTag(): String =
+        when (this) {
+            ExifDateField.DATETIME_ORIGINAL -> ExifInterface.TAG_DATETIME_ORIGINAL
+            ExifDateField.DATETIME_DIGITIZED -> ExifInterface.TAG_DATETIME_DIGITIZED
+            ExifDateField.DATETIME -> ExifInterface.TAG_DATETIME
+        }
+
+    private fun ExifDateField.offsetTag(): String =
+        when (this) {
+            ExifDateField.DATETIME_ORIGINAL -> ExifInterface.TAG_OFFSET_TIME_ORIGINAL
+            ExifDateField.DATETIME_DIGITIZED -> ExifInterface.TAG_OFFSET_TIME_DIGITIZED
+            ExifDateField.DATETIME -> ExifInterface.TAG_OFFSET_TIME
+        }
 }
 
 /** 等媒体库跟上文件改动的轮询间隔与等待上限。 */
