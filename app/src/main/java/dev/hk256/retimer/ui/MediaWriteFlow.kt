@@ -45,9 +45,11 @@ import dev.hk256.retimer.data.UserPreferences
 import dev.hk256.retimer.media.ExifImageDateWriter
 import dev.hk256.retimer.media.MediaStoreRepository
 import dev.hk256.retimer.media.MediaStoreUris
+import dev.hk256.retimer.media.mapConcurrent
 import dev.hk256.retimer.ui.theme.AppMotion
 import java.time.Instant
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -195,9 +197,11 @@ internal class MediaWriteController(
         // 能拿到媒体条目地址了，必须重新反查一次，否则它们仍会拿着只读的相册选择器
         // 地址去写入并全部失败。
         scope.launch {
+            // 新授权限后清空负缓存，让先前无权反查的 picker URI 重新参与解析。
+            mediaStoreUris.clearNegativeCache()
             val resolved =
                 withContext(Dispatchers.IO) {
-                    targets.map { target ->
+                    targets.mapConcurrent { _, target ->
                         if (target.uri == null) target.copy(uri = mediaStoreUri(target.item)) else target
                     }
                 }
@@ -244,25 +248,26 @@ internal class MediaWriteController(
             )
         // 批量开始前拍一份当前设置快照，避免写入中途配置变化导致同一批文件写入字段不一致。
         val exifDateFields = preferences.exifDateFields
-        // 大批量写入（含每项最多 1.5 秒的图库轮询）可能持续很久，把进度暴露给界面。
         writing = true
         writeProgress = 0f
         try {
+            val requests = targets.map { ExifImageDateWriter.WriteRequest(it.item, it.target) }
+            val editTargets =
+                EditTargets(
+                    fileModifiedTime = syncModified,
+                    exifDateFields = exifDateFields,
+                )
+            val lastProgressAt = AtomicLong(0L)
             val results =
                 withContext(Dispatchers.IO) {
-                    targets.mapIndexed { index, target ->
-                        writeLabel = target.item.displayName
-                        val result =
-                            writer.write(
-                                target.item,
-                                target.target,
-                                EditTargets(
-                                    fileModifiedTime = syncModified,
-                                    exifDateFields = exifDateFields,
-                                ),
-                            )
-                        writeProgress = (index + 1).toFloat() / targets.size
-                        result
+                    writer.writeBatch(requests, editTargets) { completed, total, displayName ->
+                        // 并发写入完成得很快，节流进度回写以减少无谓的 Compose 重组开销。
+                        val now = System.currentTimeMillis()
+                        val prev = lastProgressAt.get()
+                        if (completed == total || (now - prev >= 32L && lastProgressAt.compareAndSet(prev, now))) {
+                            writeLabel = displayName
+                            writeProgress = completed.toFloat() / total
+                        }
                     }
                 }
             // 只有确实写失败的项目才值得提示来源限制，避免"已经写好了却说不允许写入"。
@@ -417,13 +422,14 @@ internal class MediaPicker(
                             }
                             repository.mediaFromTree(uri)
                         } else {
-                            uris.mapNotNull(repository::mediaFromUri).map { item ->
+                            uris.mapConcurrent { _, pickedUri ->
+                                val item = repository.mediaFromUri(pickedUri) ?: return@mapConcurrent null
                                 // 相册选择器给的地址上文件名是系统内部副本的名字，能查到就用媒体库里的原名。
                                 item.copy(
                                     displayName =
                                         mediaStoreUris.displayNameFor(repository.uriFor(item), item.displayName),
                                 )
-                            }
+                            }.filterNotNull()
                         }
                     }
                 onLoaded(loaded)

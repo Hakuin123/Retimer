@@ -72,12 +72,14 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.hk256.retimer.core.MediaItem
+import dev.hk256.retimer.core.MediaKind
 import dev.hk256.retimer.core.TimeTransform
 import dev.hk256.retimer.data.UserPreferences
 import dev.hk256.retimer.data.editZoneOf
 import dev.hk256.retimer.media.MediaMetadataReader
 import dev.hk256.retimer.media.MediaStoreRepository
 import dev.hk256.retimer.media.MediaStoreUris
+import dev.hk256.retimer.media.mapConcurrent
 import dev.hk256.retimer.ui.components.ExpandingSectionCard
 import dev.hk256.retimer.ui.components.ExpressiveSwitchItem
 import dev.hk256.retimer.ui.components.FilledInfoCard
@@ -274,10 +276,18 @@ internal fun EditMediaPage(
         rememberMediaPicker(repository, mediaStoreUris) { loaded ->
             val append = appendSelection
             appendSelection = false
-            // 读一遍文件里的日期：既作为「当前」显示，也用来判断文件里是否已经写了日期。
+            // 读一遍文件里的日期：既作为「当前」显示，也用来判断文件里是否已经写了日期；视频无 EXIF 直接跳过。
             val dates =
                 withContext(Dispatchers.IO) {
-                    loaded.associate { item -> item.id to metadataReader.readImageTime(repository.uriFor(item)) }
+                    loaded.mapConcurrent { _, item ->
+                        val date =
+                            if (item.kind == MediaKind.IMAGE) {
+                                metadataReader.readImageTime(repository.uriFor(item))
+                            } else {
+                                null
+                            }
+                        item.id to date
+                    }.toMap()
                 }
             fileDates = if (append) fileDates + dates else dates
             // 追加时保留已选媒体（同一项只留一份），已填好的目标时间也不动。
@@ -391,9 +401,13 @@ internal fun EditMediaPage(
         }
         // 反查媒体条目地址是媒体库查询，放到 IO 线程；解析完再走写入链。
         scope.launch {
+            // 用户可能在系统设置刚授完权限再回到应用点写入，写入前先清负缓存再反查。
+            mediaStoreUris.clearNegativeCache()
             val targets =
                 withContext(Dispatchers.IO) {
-                    selected.map { row -> MediaWriteTarget(row.item, row.target!!, writer.mediaStoreUri(row.item)) }
+                    selected.mapConcurrent { _, row ->
+                        MediaWriteTarget(row.item, row.target!!, writer.mediaStoreUri(row.item))
+                    }
                 }
             writer.write(targets) { message ->
                 resultMessage = message
@@ -464,9 +478,9 @@ internal fun EditMediaPage(
                         val thumbnailUris by produceState<Map<String, Uri?>>(emptyMap(), media, writer) {
                             value =
                                 withContext(Dispatchers.IO) {
-                                    media.associate { item ->
+                                    media.mapConcurrent { _, item ->
                                         item.id to runCatching { writer.writableUri(item) }.getOrNull()
-                                    }
+                                    }.toMap()
                                 }
                         }
                         val previewRows =

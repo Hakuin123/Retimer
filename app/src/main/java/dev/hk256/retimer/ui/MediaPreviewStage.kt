@@ -93,16 +93,16 @@ internal fun MediaPreviewStage(
             val comparator =
                 when (sort) {
                     MediaSort.NAME -> compareBy<MediaPreviewRow> { it.displayName.lowercase() }
-                    // 没有时间的排在最后：用 "~" 占位，比任何时间字符串都靠后。
-                    MediaSort.ORIGINAL -> compareBy { it.currentTime?.toString() ?: "~" }
-                    MediaSort.TARGET -> compareBy { it.targetTime?.toString() ?: "~" }
+                    // 直接比较 Instant，避免排序期间每条元素分配临时字符串。
+                    MediaSort.ORIGINAL -> compareBy<MediaPreviewRow, Instant?>(nullsLast()) { it.currentTime }
+                    MediaSort.TARGET -> compareBy<MediaPreviewRow, Instant?>(nullsLast()) { it.targetTime }
                 }
             val sorted = rows.sortedWith(comparator)
             if (descending) sorted.reversed() else sorted
         }
-    val processable = rows.count { it.included && it.targetTime != null }
+    val processable = remember(rows) { rows.count { it.included && it.targetTime != null } }
     // "跳过"统一指"这一项没有可写入的时间"，两个页面对同一个意思只用这一个词。
-    val skipped = rows.count { it.targetTime == null }
+    val skipped = remember(rows) { rows.count { it.targetTime == null } }
 
     Column(
         // 底部留出一份间距，动作条不要贴着底部导航栏。

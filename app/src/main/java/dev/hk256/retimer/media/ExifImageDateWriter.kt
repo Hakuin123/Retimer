@@ -5,7 +5,9 @@
 package dev.hk256.retimer.media
 
 import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.ContentValues
+import android.net.Uri
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import dev.hk256.retimer.core.EditTargets
@@ -15,11 +17,12 @@ import dev.hk256.retimer.core.MediaDateWriter
 import dev.hk256.retimer.core.MediaItem
 import dev.hk256.retimer.core.MediaKind
 import dev.hk256.retimer.core.ProcessingResult
+import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.delay
 
 class ExifImageDateWriter(
@@ -31,12 +34,97 @@ class ExifImageDateWriter(
     // 小写 x：零偏移写成 "+00:00" 而不是 "Z"——EXIF 规范写作 ±HH:MM，有的第三方读取器不认 "Z"。
     private val offsetFormatter = DateTimeFormatter.ofPattern("xxx", Locale.US)
 
+    internal data class WriteRequest(
+        val item: MediaItem,
+        val target: Instant,
+    )
+
+    private sealed interface FileWriteOutcome {
+        data class Done(val result: ProcessingResult) : FileWriteOutcome
+
+        data class Written(
+            val mediaUri: Uri?,
+            val target: Instant,
+            val reasons: MutableList<String>,
+        ) : FileWriteOutcome
+    }
+
+    private data class PendingGalleryCheck(
+        val index: Int,
+        val uri: Uri,
+        val targetMillis: Long,
+    )
+
     override suspend fun write(
         item: MediaItem,
         target: Instant,
         targets: EditTargets,
-    ): ProcessingResult {
-        if (item.kind != MediaKind.IMAGE) return ProcessingResult.Skipped("仅支持图片 EXIF 写入")
+    ): ProcessingResult = writeBatch(listOf(WriteRequest(item, target)), targets) { _, _, _ -> }.first()
+
+    /**
+     * 批量写入 EXIF 与可选的文件时间戳，并将 MediaStore 图库日期校验合并为分块 `IN` 查询：
+     * 所有文件并发写入后，整个批次共享一次图库轮询上限，避免逐项串行等待 1.5s。
+     */
+    internal suspend fun writeBatch(
+        requests: List<WriteRequest>,
+        targets: EditTargets,
+        onItemCompleted: (completed: Int, total: Int, displayName: String) -> Unit,
+    ): List<ProcessingResult> {
+        if (requests.isEmpty()) return emptyList()
+        val total = requests.size
+        val completedCount = AtomicInteger(0)
+
+        val outcomes =
+            requests.mapConcurrent { _, request ->
+                val outcome = writeFileAndRequestMediaUpdate(request.item, request.target, targets)
+                onItemCompleted(completedCount.incrementAndGet(), total, request.item.displayName)
+                outcome
+            }
+
+        val pendingGallery =
+            outcomes.mapIndexedNotNull { index, outcome ->
+                val written = outcome as? FileWriteOutcome.Written ?: return@mapIndexedNotNull null
+                val uri = written.mediaUri ?: return@mapIndexedNotNull null
+                PendingGalleryCheck(index = index, uri = uri, targetMillis = written.target.toEpochMilli())
+            }.toMutableList()
+
+        if (pendingGallery.isNotEmpty()) {
+            val matched = batchCheckGalleryDates(pendingGallery)
+            pendingGallery.removeAll { it.index in matched }
+            var waited = 0L
+            while (pendingGallery.isNotEmpty() && waited < GALLERY_UPDATE_TIMEOUT_MS) {
+                delay(GALLERY_UPDATE_POLL_MS)
+                waited += GALLERY_UPDATE_POLL_MS
+                val newlyMatched = batchCheckGalleryDates(pendingGallery)
+                pendingGallery.removeAll { it.index in newlyMatched }
+            }
+            for (unmatched in pendingGallery) {
+                val written = outcomes[unmatched.index] as FileWriteOutcome.Written
+                written.reasons += "图库中的拍摄日期未能更新"
+            }
+        }
+
+        return outcomes.map { outcome ->
+            when (outcome) {
+                is FileWriteOutcome.Done -> outcome.result
+                is FileWriteOutcome.Written ->
+                    if (outcome.reasons.isEmpty()) {
+                        ProcessingResult.Success
+                    } else {
+                        ProcessingResult.Partial(outcome.reasons.joinToString("，"))
+                    }
+            }
+        }
+    }
+
+    private fun writeFileAndRequestMediaUpdate(
+        item: MediaItem,
+        target: Instant,
+        targets: EditTargets,
+    ): FileWriteOutcome {
+        if (item.kind != MediaKind.IMAGE) {
+            return FileWriteOutcome.Done(ProcessingResult.Skipped("仅支持图片 EXIF 写入"))
+        }
 
         val uri = uriProvider(item)
         return try {
@@ -69,7 +157,7 @@ class ExifImageDateWriter(
                     gpsTime = formattedGpsTime
                 }
                 exif.saveAttributes()
-            } ?: return ProcessingResult.Failed("无法打开媒体写入描述符")
+            } ?: return FileWriteOutcome.Done(ProcessingResult.Failed("无法打开媒体写入描述符"))
 
             val verified = contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
                 val exif = ExifInterface(descriptor.fileDescriptor)
@@ -80,16 +168,13 @@ class ExifImageDateWriter(
                             exif.getAttribute(ExifInterface.TAG_GPS_TIMESTAMP) == gpsTime)
                 datesMatched && gpsMatched
             } == true
-            if (!verified) return ProcessingResult.Failed("写入后校验失败")
+            if (!verified) return FileWriteOutcome.Done(ProcessingResult.Failed("写入后校验失败"))
 
-            // 先尝试直接改媒体库里的拍摄日期（有的设备接受），改不动也不代表图库没更新：
-            // Android 14 起这个值由 MediaProvider 按文件元数据推导，所以必须读回来才知道。
-            //
-            // 整段只对媒体库条目做：SAF 选中的文件不在媒体库里，galleryDateMatches 对它们
-            // 恒为 false，不拦住的话每张都会白等完整个轮询超時，最后还要误报一条
-            // "图库中的拍摄日期未能更新"。
             val reasons = mutableListOf<String>()
-            if (isMediaItemUri(uri)) {
+            val isMedia = isMediaItemUri(uri)
+            if (isMedia) {
+                // 先尝试直接改媒体库里的拍摄日期（有的设备接受），改不动也不代表图库没更新：
+                // Android 14 起这个值由 MediaProvider 按文件元数据推导，后续在批处理阶段统一回读校验。
                 runCatching {
                     contentResolver.update(
                         uri,
@@ -100,17 +185,6 @@ class ExifImageDateWriter(
                         null,
                     )
                 }
-                // 媒体库是异步跟着文件走的：文件写完后 MediaProvider 才重算这一格，
-                // 刚写完立刻读会读到旧值。这里短暂重试几次，避免误报"未能更新"。
-                var galleryUpdated = galleryDateMatches(uri, target)
-                var waited = 0L
-                while (!galleryUpdated && waited < GALLERY_UPDATE_TIMEOUT_MS) {
-                    delay(GALLERY_UPDATE_POLL_MS)
-                    waited += GALLERY_UPDATE_POLL_MS
-                    galleryUpdated = galleryDateMatches(uri, target)
-                }
-                // 没能做到的部分逐条说明，避免只给一个"部分成功"让人猜。
-                if (!galleryUpdated) reasons += "图库中的拍摄日期未能更新"
             }
             if (targets.fileModifiedTime) {
                 // 优先用媒体库里的真实路径：相册选择器给的路径是系统内部副本，改了也没意义。
@@ -125,28 +199,91 @@ class ExifImageDateWriter(
                     }
                 }
             }
-            if (reasons.isEmpty()) ProcessingResult.Success else ProcessingResult.Partial(reasons.joinToString("，"))
+            FileWriteOutcome.Written(
+                mediaUri = if (isMedia) uri else null,
+                target = target,
+                reasons = reasons,
+            )
         } catch (error: Exception) {
-            ProcessingResult.Failed(error.message ?: "EXIF 写入失败")
+            FileWriteOutcome.Done(ProcessingResult.Failed(error.message ?: "EXIF 写入失败"))
         }
     }
 
     /**
-     * 图库记录的拍摄日期是否已经是 [target]。
-     *
-     * 读不到（不是媒体条目、没有读取权限、字段为空）时不判定为失败：数据库那格由
-     * MediaProvider 维护，我们改的始终是文件里的元数据，不能凭一次 update 的结果下结论。
+     * 按集合分块批量查询 `DATE_TAKEN`，返回已确认匹配（或字段不可读/为空，不误报）的条目索引集合。
      */
-    private fun galleryDateMatches(uri: android.net.Uri, target: Instant): Boolean {
-        if (!isMediaItemUri(uri)) return false
-        val taken =
-            runCatching {
-                contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DATE_TAKEN), null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+    private fun batchCheckGalleryDates(pending: List<PendingGalleryCheck>): Set<Int> {
+        val matched = HashSet<Int>(pending.size)
+        val byCollection = LinkedHashMap<Uri, MutableList<Pair<PendingGalleryCheck, Long>>>()
+
+        for (entry in pending) {
+            val id = runCatching { ContentUris.parseId(entry.uri) }.getOrNull()
+            val segments = entry.uri.pathSegments
+            if (id == null || segments.size < 4) {
+                matched += entry.index
+                continue
+            }
+            val collectionUri =
+                Uri.Builder()
+                    .scheme(ContentResolver.SCHEME_CONTENT)
+                    .authority(MediaStore.AUTHORITY)
+                    .appendPath(segments[0])
+                    .appendPath(segments[1])
+                    .appendPath(segments[2])
+                    .build()
+            byCollection.getOrPut(collectionUri) { mutableListOf() }.add(entry to id)
+        }
+
+        for ((collectionUri, group) in byCollection) {
+            // SQLite 绑定参数上限为 999，分块控制在 200 以内兼顾效率与兼容性。
+            for (chunk in group.chunked(GALLERY_BATCH_QUERY_CHUNK_SIZE)) {
+                val idToEntries = chunk.groupBy({ it.second }, { it.first })
+                val placeholders = chunk.joinToString(",") { "?" }
+                val args = chunk.map { it.second.toString() }.toTypedArray()
+                val queriedTakenById = HashMap<Long, Long?>(chunk.size)
+                val querySucceeded =
+                    runCatching {
+                        contentResolver.query(
+                            collectionUri,
+                            arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATE_TAKEN),
+                            "${MediaStore.MediaColumns._ID} IN ($placeholders)",
+                            args,
+                            null,
+                        )?.use { cursor ->
+                            while (cursor.moveToNext()) {
+                                val rowId = cursor.getLong(0)
+                                val taken = if (cursor.isNull(1)) null else cursor.getLong(1)
+                                queriedTakenById[rowId] = taken
+                            }
+                        } != null
+                    }.getOrDefault(false)
+
+                if (!querySucceeded) {
+                    // 读不到（无权或提供方不支持批量查）时不判定为失败，保持与原单条语义一致。
+                    chunk.forEach { matched += it.first.index }
+                    continue
                 }
-            }.getOrNull() ?: return true
-        // EXIF 只精确到秒，容一秒再比较，避免因为毫秒位不同而误报。
-        return kotlin.math.abs(taken - target.toEpochMilli()) <= 1000L
+
+                for ((id, entries) in idToEntries) {
+                    if (id !in queriedTakenById) {
+                        entries.forEach { matched += it.index }
+                        continue
+                    }
+                    val taken = queriedTakenById[id]
+                    if (taken == null) {
+                        entries.forEach { matched += it.index }
+                        continue
+                    }
+                    for (entry in entries) {
+                        // EXIF 只精确到秒，容一秒再比较，避免因为毫秒位不同而误报。
+                        if (kotlin.math.abs(taken - entry.targetMillis) <= 1000L) {
+                            matched += entry.index
+                        }
+                    }
+                }
+            }
+        }
+        return matched
     }
 
     /** 媒体库记录的真实文件路径；相册选择器的条目也能靠它绕开内部副本路径。 */
@@ -176,3 +313,4 @@ class ExifImageDateWriter(
 /** 等媒体库跟上文件改动的轮询间隔与等待上限。 */
 private const val GALLERY_UPDATE_POLL_MS = 300L
 private const val GALLERY_UPDATE_TIMEOUT_MS = 1500L
+private const val GALLERY_BATCH_QUERY_CHUNK_SIZE = 200

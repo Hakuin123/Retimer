@@ -62,12 +62,14 @@ import androidx.compose.ui.unit.dp
 import dev.hk256.retimer.core.DateCandidate
 import dev.hk256.retimer.core.FilenameDateParser
 import dev.hk256.retimer.core.MediaItem
+import dev.hk256.retimer.core.MediaKind
 import dev.hk256.retimer.data.FilenameRuleState
 import dev.hk256.retimer.data.UserPreferences
 import dev.hk256.retimer.data.editZoneOf
 import dev.hk256.retimer.media.MediaMetadataReader
 import dev.hk256.retimer.media.MediaStoreRepository
 import dev.hk256.retimer.media.MediaStoreUris
+import dev.hk256.retimer.media.mapConcurrent
 import dev.hk256.retimer.ui.components.ExpandingSectionCard
 import dev.hk256.retimer.ui.components.ExpressiveListItem
 import dev.hk256.retimer.ui.components.ExpressiveSwitchItem
@@ -78,6 +80,8 @@ import dev.hk256.retimer.ui.theme.AppMotion
 import dev.hk256.retimer.ui.theme.AppTypeScale
 import java.time.Instant
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -179,12 +183,23 @@ internal fun RepairMediaPage(
     suspend fun runAnalysis() {
         val currentMedia = media
         if (currentMedia.isEmpty()) return
+        val total = currentMedia.size
+        val completedCount = AtomicInteger(0)
+        val lastProgressAt = AtomicLong(0L)
+        val needMetadataForEligibility = !overwrite
         val newRows =
             withContext(Dispatchers.IO) {
-                currentMedia.mapIndexed { index, item ->
-                    analysisProgress = (index + 1).toFloat() / currentMedia.size
-                    analysisLabel = item.displayName
-                    val metadata = metadataReader.readImageTime(repository.uriFor(item))
+                currentMedia.mapConcurrent { _, item ->
+                    // 仅图片支持 EXIF；当来源不依赖元数据、覆盖已开启且 MediaStore 已有时间显示时，跳过昂贵的 EXIF 读盘。
+                    val needExifRead =
+                        item.kind == MediaKind.IMAGE &&
+                            (source == RepairSource.METADATA || needMetadataForEligibility || item.metadataTime == null)
+                    val metadata =
+                        if (needExifRead) {
+                            metadataReader.readImageTime(repository.uriFor(item))
+                        } else {
+                            null
+                        }
                     val candidate =
                         when (source) {
                             RepairSource.METADATA ->
@@ -210,6 +225,13 @@ internal fun RepairMediaPage(
                     // 文件里已经有日期字段的项目默认不勾选：它可能是有意保留的日期，
                     // 只有用户显式开启"覆盖已存在的日期字段"时才一并勾选。
                     val eligible = candidate.value != null && (overwrite || metadata == null)
+                    val done = completedCount.incrementAndGet()
+                    val now = System.currentTimeMillis()
+                    val prev = lastProgressAt.get()
+                    if (done == total || (now - prev >= 32L && lastProgressAt.compareAndSet(prev, now))) {
+                        analysisProgress = done.toFloat() / total
+                        analysisLabel = item.displayName
+                    }
                     RepairRow(item, candidate, fileDate = metadata, included = eligible)
                 }
             }
@@ -273,9 +295,11 @@ internal fun RepairMediaPage(
         }
         // 反查一次并记下地址：申请写入授权和后面真正写入用的是同一批地址。
         scope.launch {
+            // 用户可能在系统设置刚授完权限再回到应用点写入，写入前先清负缓存再反查。
+            mediaStoreUris.clearNegativeCache()
             val targets =
                 withContext(Dispatchers.IO) {
-                    selected.map { row ->
+                    selected.mapConcurrent { _, row ->
                         MediaWriteTarget(row.item, row.candidate.value!!, writer.mediaStoreUri(row.item))
                     }
                 }
@@ -336,9 +360,9 @@ internal fun RepairMediaPage(
                         val thumbnailUris by produceState<Map<String, android.net.Uri?>>(emptyMap(), media, writer) {
                             value =
                                 withContext(Dispatchers.IO) {
-                                    media.associate { item ->
+                                    media.mapConcurrent { _, item ->
                                         item.id to runCatching { writer.writableUri(item) }.getOrNull()
-                                    }
+                                    }.toMap()
                                 }
                         }
                         val previewRows =

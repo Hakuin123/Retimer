@@ -10,6 +10,7 @@ import android.content.Context
 import android.database.Cursor
 import android.net.Uri
 import android.provider.MediaStore
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 把各种来源的媒体 URI 统一转换成 MediaStore 的“媒体条目 URI”。
@@ -30,6 +31,33 @@ class MediaStoreUris(context: Context) {
 
     private val context = context.applicationContext
     private val resolver: ContentResolver = this.context.contentResolver
+    // 同一条 URI 在选图、预览和写入阶段会被反复反查，缓存结果以消除重复全表扫描。
+    private val resolvedCache = ConcurrentHashMap<Uri, Uri>()
+    // 仅对触发全表扫描的 picker URI 与路径反查做短期（2s）负缓存，挡住单次连贯流程内的重复失败查询，
+    // 同时避免把 MediaStore 异步索引延迟或用户在系统设置中授权前的临时失败永久化。
+    private val unresolvedPickerCache = ConcurrentHashMap<Uri, Long>()
+    private val unresolvedPathCache = ConcurrentHashMap<String, Long>()
+
+    /** 用户新授予读取媒体权限或主动触发写入/重插前清空负缓存，让先前反查失败的条目立即重新解析。 */
+    fun clearNegativeCache() {
+        unresolvedPickerCache.clear()
+        unresolvedPathCache.clear()
+    }
+
+    /** 媒体条目被重插替换或删除后清理对应缓存，避免命中已失效的地址。 */
+    fun invalidate(uri: Uri?) {
+        if (uri == null) return
+        resolvedCache.remove(uri)
+        unresolvedPickerCache.remove(uri)
+        unresolvedPathCache.clear()
+    }
+
+    private fun <K : Any> ConcurrentHashMap<K, Long>.isFreshlyUnresolved(key: K): Boolean {
+        val failedAt = this[key] ?: return false
+        if (System.nanoTime() - failedAt < NEGATIVE_CACHE_TTL_NS) return true
+        remove(key, failedAt)
+        return false
+    }
 
     /**
      * 把原始 URI 转换成 MediaStore 的媒体条目 URI；无法转换时返回 null，
@@ -40,13 +68,32 @@ class MediaStoreUris(context: Context) {
     fun resolve(raw: Uri?, filePath: String? = null): Uri? {
         if (raw != null) {
             if (isMediaItemUri(raw)) return raw
-            if (isPickerUri(raw)) {
-                pickerUriToMediaItemUri(raw)?.let { return it }
-            } else {
-                documentUriToMediaItemUri(raw)?.let { return it }
+            resolvedCache[raw]?.let { return it }
+            val direct =
+                if (isPickerUri(raw)) {
+                    if (unresolvedPickerCache.isFreshlyUnresolved(raw)) {
+                        null
+                    } else {
+                        pickerUriToMediaItemUri(raw).also { resolved ->
+                            if (resolved == null) unresolvedPickerCache[raw] = System.nanoTime()
+                        }
+                    }
+                } else {
+                    // SAF 文档走直接 ID 转换且常无 filePath，不设负缓存以免阻塞刚入库文件的后续解析。
+                    documentUriToMediaItemUri(raw)
+                }
+            if (direct != null) {
+                resolvedCache[raw] = direct
+                unresolvedPickerCache.remove(raw)
+                return direct
             }
         }
-        return filePath?.takeIf { it.isNotBlank() }?.let(::mediaItemUriForPath)
+        val byPath = filePath?.takeIf { it.isNotBlank() }?.let(::mediaItemUriForPathCached)
+        if (byPath != null && raw != null) {
+            resolvedCache[raw] = byPath
+            unresolvedPickerCache.remove(raw)
+        }
+        return byPath
     }
 
     /** photo picker 的 URI：`content://media/picker/<user>/<authority>/media/<id>`。 */
@@ -64,7 +111,8 @@ class MediaStoreUris(context: Context) {
      */
     fun displayNameFor(raw: Uri?, fallback: String): String {
         val picker = raw?.takeIf(::isPickerUri) ?: return fallback
-        val item = pickerUriToMediaItemUri(picker) ?: return fallback
+        // 复用 resolve 让反查结果进入缓存，后续预览和写入可直接命中。
+        val item = resolve(picker) ?: return fallback
         return queryString(item, MediaStore.MediaColumns.DISPLAY_NAME)?.takeIf { it.isNotBlank() } ?: fallback
     }
 
@@ -78,8 +126,8 @@ class MediaStoreUris(context: Context) {
      * 只要匹配结果不唯一就放弃，避免把日期写到别的文件上。
      */
     private fun pickerUriToMediaItemUri(uri: Uri): Uri? {
-        queryString(uri, MediaStore.MediaColumns.DATA)?.let { path ->
-            mediaItemUriForPath(path)?.let { return it }
+        queryString(uri, MediaStore.MediaColumns.DATA)?.takeIf { it.isNotBlank() }?.let { path ->
+            mediaItemUriForPathCached(path)?.let { return it }
         }
         return mediaItemUriForPickerColumns(uri)
     }
@@ -159,6 +207,17 @@ class MediaStoreUris(context: Context) {
         return mediaItemUri(volumeOf(converted), collection, id)
     }
 
+    private fun mediaItemUriForPathCached(path: String): Uri? {
+        if (unresolvedPathCache.isFreshlyUnresolved(path)) return null
+        val resolved = mediaItemUriForPath(path)
+        if (resolved != null) {
+            unresolvedPathCache.remove(path)
+        } else {
+            unresolvedPathCache[path] = System.nanoTime()
+        }
+        return resolved
+    }
+
     /** 用文件绝对路径在媒体库中查回 _ID。 */
     private fun mediaItemUriForPath(path: String): Uri? =
         runCatching {
@@ -230,6 +289,7 @@ class MediaStoreUris(context: Context) {
         const val IMAGES_SEGMENT = "images"
         const val VIDEO_SEGMENT = "video"
         const val AUDIO_SEGMENT = "audio"
+        const val NEGATIVE_CACHE_TTL_NS = 2_000_000_000L
 
         val PICKER_COLUMNS = arrayOf(
             MediaStore.MediaColumns.SIZE,

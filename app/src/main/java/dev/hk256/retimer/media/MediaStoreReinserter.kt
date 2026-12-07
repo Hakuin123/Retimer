@@ -19,8 +19,11 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.channels.FileChannel
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -70,6 +73,9 @@ internal class MediaStoreReinserter(
         val volumeName: String,
         val relativePath: String,
         val displayName: String,
+        val size: Long,
+        /** 仅记录从 `mediaUri` 直接查出的 `_data`，绝不混入 `fallbackFilePath`，防止删除阶段误删副本或无关路径。 */
+        val mediaDataPath: String?,
     )
 
     suspend fun reinsert(
@@ -82,23 +88,30 @@ internal class MediaStoreReinserter(
             return BatchReport(total = 0, succeeded = 0, skipped = 0, failed = 0, failureReasons = emptyList())
         }
 
-        // 先解析每个项目的目标时间，按从旧到新排序，确保 DATE_ADDED 严格递增。
-        val planned = mutableListOf<PlannedItem>()
-        var skipped = 0
-        items.forEachIndexed { index, item ->
-            currentCoroutineContext().ensureActive()
-            onProgress(index, items.size, "正在读取时间：${item.displayName}")
-            val rawUri = repository.uriFor(item)
-            val mediaUri = mediaStoreUris.resolve(rawUri, item.filePath)
-            val readableUri = mediaUri ?: rawUri
-            val imageTime = if (item.kind == MediaKind.IMAGE) metadataReader.readImageTime(readableUri) else null
-            val targetTime = imageTime ?: item.metadataTime ?: item.fileModifiedTime
-            if (targetTime == null) {
-                skipped++
-            } else {
-                planned += PlannedItem(item, rawUri, mediaUri, targetTime)
+        // 开始重插前清理短期负缓存，确保刚入库或刚在系统设置授完权的条目能被重新反查。
+        mediaStoreUris.clearNegativeCache()
+        // 并发读取所有项目的目标时间与媒体库 URI，再按从旧到新排序；后续重插仍需严格串行以保证 DATE_ADDED 递增。
+        val totalItems = items.size
+        val scannedCount = AtomicInteger(0)
+        val lastScanProgressAt = AtomicLong(0L)
+        val scanResults =
+            items.mapConcurrent { _, item ->
+                currentCoroutineContext().ensureActive()
+                val rawUri = repository.uriFor(item)
+                val mediaUri = mediaStoreUris.resolve(rawUri, item.filePath)
+                val readableUri = mediaUri ?: rawUri
+                val imageTime = if (item.kind == MediaKind.IMAGE) metadataReader.readImageTime(readableUri) else null
+                val targetTime = imageTime ?: item.metadataTime ?: item.fileModifiedTime
+                val done = scannedCount.incrementAndGet()
+                val now = System.currentTimeMillis()
+                val prev = lastScanProgressAt.get()
+                if (done == totalItems || (now - prev >= 32L && lastScanProgressAt.compareAndSet(prev, now))) {
+                    onProgress(done, totalItems, "正在读取时间：${item.displayName}")
+                }
+                if (targetTime == null) null else PlannedItem(item, rawUri, mediaUri, targetTime)
             }
-        }
+        val skipped = scanResults.count { it == null }
+        val planned = scanResults.filterNotNull().toMutableList()
 
         planned.sortWith(compareBy<PlannedItem> { it.targetTime }.thenBy { it.item.displayName })
 
@@ -170,7 +183,7 @@ internal class MediaStoreReinserter(
             runCatching { resolver.insert(collectionUri, insertValues) }.getOrNull()
                 ?: return "无法在媒体库创建新条目"
 
-        val expectedSize = resolveSize(mediaUri, item.filePath)
+        val expectedSize = resolveSize(mediaUri, sourceMeta.mediaDataPath, sourceMeta.size)
         var originalDeleted = false
         try {
             val copiedBytes = copyContent(mediaUri, insertedUri)
@@ -189,12 +202,13 @@ internal class MediaStoreReinserter(
                 throw IOException("无法发布新媒体条目，已保留原文件")
             }
 
-            if (!deleteOriginal(entry, mediaUri)) {
+            if (!deleteOriginal(entry, mediaUri, sourceMeta.mediaDataPath)) {
                 // 无法删掉原文件时清理新插入的副本，避免相册中出现重复文件。
                 runCatching { resolver.delete(insertedUri, null, null) }
                 return "无法删除原文件（请授予「所有文件访问权限」或通过「选择文件夹」选择媒体）"
             }
             originalDeleted = true
+            mediaStoreUris.invalidate(entry.rawUri)
 
             // 原文件已删除，此时将临时名改回原文件名，避免同目录同名冲突导致系统追加 (1) 后缀。
             val renameValues =
@@ -241,15 +255,48 @@ internal class MediaStoreReinserter(
         return sourceFd.use { src ->
             targetFd.use { dst ->
                 var total = 0L
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                 FileInputStream(src.fileDescriptor).use { input ->
                     FileOutputStream(dst.fileDescriptor).use { output ->
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            total += read
+                        val srcChannel = input.channel
+                        val dstChannel = output.channel
+                        val channelSize = runCatching { srcChannel.size() }.getOrDefault(-1L)
+                        var transferFailed = false
+                        // 优先尝试 FileChannel.transferTo 走内核 sendfile/零拷贝路径；
+                        // 部分 Android FUSE/SAF 描述符不支持时回退到 256KB 大缓冲拷贝。
+                        if (channelSize > 0L) {
+                            while (total < channelSize) {
+                                currentCoroutineContext().ensureActive()
+                                val transferred =
+                                    runCatching {
+                                        srcChannel.transferTo(
+                                            total,
+                                            minOf(TRANSFER_CHUNK_BYTES, channelSize - total),
+                                            dstChannel,
+                                        )
+                                    }.getOrElse {
+                                        transferFailed = true
+                                        0L
+                                    }
+                                if (transferred <= 0L) {
+                                    transferFailed = true
+                                    break
+                                }
+                                total += transferred
+                            }
+                        } else {
+                            transferFailed = true
+                        }
+                        if (transferFailed && total < channelSize.coerceAtLeast(0L) || (channelSize <= 0L && transferFailed)) {
+                            // 回退前把输入位置对齐到已写入偏移（通常为 0），确保续传不丢不重。
+                            runCatching { srcChannel.position(total) }
+                            val buffer = ByteArray(COPY_BUFFER_BYTES)
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                output.write(buffer, 0, read)
+                                total += read
+                            }
                         }
                         output.flush()
                     }
@@ -267,8 +314,8 @@ internal class MediaStoreReinserter(
      * 防止误删无关路径或 picker 副本后留下重复原文件；若磁盘原文件确实已由本步骤删除，
      * 则通知媒体扫描器清理残留索引并返回 true，避免上层误删已发布的新副本。
      */
-    private fun deleteOriginal(entry: PlannedItem, mediaUri: Uri): Boolean {
-        val pathBeforeDelete = queryDataPath(mediaUri)
+    private fun deleteOriginal(entry: PlannedItem, mediaUri: Uri, mediaDataPath: String?): Boolean {
+        val pathBeforeDelete = mediaDataPath ?: queryDataPath(mediaUri)
         runCatching { resolver.delete(mediaUri, null, null) }
         if (!mediaEntryExists(mediaUri)) return true
 
@@ -308,11 +355,14 @@ internal class MediaStoreReinserter(
                 MediaStore.MediaColumns.RELATIVE_PATH,
                 MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.DATA,
+                OpenableColumns.SIZE,
             )
         var volumeName: String? = null
         var relativePath: String? = null
         var displayName: String? = null
-        var dataPath: String? = fallbackFilePath
+        var mediaDataPath: String? = null
+        var fallbackDataPath: String? = fallbackFilePath
+        var size = -1L
 
         runCatching {
             resolver.query(mediaUri, projection, null, null, null)?.use { cursor ->
@@ -320,7 +370,11 @@ internal class MediaStoreReinserter(
                     volumeName = cursor.stringOrNull(0)
                     relativePath = cursor.stringOrNull(1)
                     displayName = cursor.stringOrNull(2)
-                    cursor.stringOrNull(3)?.let { dataPath = it }
+                    cursor.stringOrNull(3)?.takeIf { it.isNotBlank() }?.let {
+                        mediaDataPath = it
+                        fallbackDataPath = it
+                    }
+                    if (!cursor.isNull(4)) size = cursor.getLong(4)
                 }
             }
         }
@@ -332,7 +386,7 @@ internal class MediaStoreReinserter(
 
         val resolvedRelativePath =
             relativePath?.takeIf { it.isNotBlank() }
-                ?: derivePrimaryRelativePath(resolvedVolume, dataPath)
+                ?: derivePrimaryRelativePath(resolvedVolume, fallbackDataPath)
                 ?: return null
 
         val resolvedDisplayName = displayName?.takeIf { it.isNotBlank() } ?: return null
@@ -341,6 +395,8 @@ internal class MediaStoreReinserter(
             volumeName = resolvedVolume,
             relativePath = resolvedRelativePath,
             displayName = resolvedDisplayName,
+            size = size,
+            mediaDataPath = mediaDataPath,
         )
     }
 
@@ -352,7 +408,8 @@ internal class MediaStoreReinserter(
         return parent?.takeIf { it.isNotBlank() }?.trimEnd('/')?.plus("/")
     }
 
-    private fun resolveSize(uri: Uri, filePath: String?): Long {
+    private fun resolveSize(uri: Uri, filePath: String?, cachedSize: Long): Long {
+        if (cachedSize > 0L) return cachedSize
         if (!filePath.isNullOrBlank()) {
             val len = runCatching { File(filePath).length() }.getOrDefault(-1L)
             if (len > 0L) return len
@@ -387,4 +444,9 @@ internal class MediaStoreReinserter(
 
     private fun android.database.Cursor.stringOrNull(index: Int): String? =
         if (isNull(index)) null else getString(index)
+
+    private companion object {
+        const val TRANSFER_CHUNK_BYTES = 4L * 1024L * 1024L
+        const val COPY_BUFFER_BYTES = 256 * 1024
+    }
 }
