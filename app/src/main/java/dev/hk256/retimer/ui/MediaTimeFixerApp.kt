@@ -419,7 +419,7 @@ private fun ToolsPage(
     val mediaStoreUris = remember { MediaStoreUris(context) }
     val preferences = remember { UserPreferences(context) }
     val zoneId = remember(settings.editZoneOffsetSeconds) { editZoneOf(settings.editZoneOffsetSeconds) }
-    val metadataReader = remember(zoneId) { MediaMetadataReader(context.contentResolver, zoneId) }
+    val metadataReader = remember(zoneId) { MediaMetadataReader(context, zoneId) }
     val reinserter =
         remember(metadataReader) {
             MediaStoreReinserter(context, repository, mediaStoreUris, metadataReader)

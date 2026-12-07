@@ -40,15 +40,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import dev.hk256.retimer.core.EditTargets
 import dev.hk256.retimer.core.MediaItem
+import dev.hk256.retimer.core.MediaKind
 import dev.hk256.retimer.core.ProcessingResult
 import dev.hk256.retimer.data.UserPreferences
 import dev.hk256.retimer.media.ExifImageDateWriter
 import dev.hk256.retimer.media.MediaStoreRepository
 import dev.hk256.retimer.media.MediaStoreUris
+import dev.hk256.retimer.media.VideoDateWriter
 import dev.hk256.retimer.media.mapConcurrent
 import dev.hk256.retimer.ui.theme.AppMotion
 import java.time.Instant
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -237,38 +240,81 @@ internal class MediaWriteController(
         }
     }
 
-    /** 把目标时间写进 EXIF（及可选的媒体日期/文件修改时间），并汇总结果文案。 */
+    /** 把目标时间写进文件元数据（及可选的媒体日期/文件修改时间），并汇总结果文案。 */
     private suspend fun writeTargets(targets: List<MediaWriteTarget>): String {
         val uriById = targets.associate { it.item.id to it.uri }
-        val writer =
+        val uriProvider: (MediaItem) -> Uri = { item -> uriById[item.id] ?: repository.uriFor(item) }
+        // 图片写 EXIF，视频改容器里的拍摄时间（见 VideoDateWriter）。两者共用同一套
+        // 权限申请、批量授权与结果汇总，页面只关心「写了什么、结果如何」。
+        val imageWriter =
             ExifImageDateWriter(
                 contentResolver = context.contentResolver,
-                uriProvider = { item -> uriById[item.id] ?: repository.uriFor(item) },
+                uriProvider = uriProvider,
                 zoneId = zoneId,
             )
         // 批量开始前拍一份当前设置快照，避免写入中途配置变化导致同一批文件写入字段不一致。
         val exifDateFields = preferences.exifDateFields
+        val videoWriter =
+            VideoDateWriter(
+                contentResolver = context.contentResolver,
+                uriProvider = uriProvider,
+            )
         writing = true
         writeProgress = 0f
         try {
-            val requests = targets.map { ExifImageDateWriter.WriteRequest(it.item, it.target) }
+            val totalCount = targets.size
+            val completedCount = AtomicInteger(0)
+            val lastProgressAt = AtomicLong(0L)
+            fun reportProgress(displayName: String, completed: Int) {
+                // 并发写入完成得很快，节流进度回写以减少无谓的 Compose 重组开销。
+                val now = System.currentTimeMillis()
+                val prev = lastProgressAt.get()
+                if (completed == totalCount || (now - prev >= 32L && lastProgressAt.compareAndSet(prev, now))) {
+                    writeLabel = displayName
+                    writeProgress = completed.toFloat() / totalCount
+                }
+            }
             val editTargets =
                 EditTargets(
                     fileModifiedTime = syncModified,
                     exifDateFields = exifDateFields,
                 )
-            val lastProgressAt = AtomicLong(0L)
             val results =
                 withContext(Dispatchers.IO) {
-                    writer.writeBatch(requests, editTargets) { completed, total, displayName ->
-                        // 并发写入完成得很快，节流进度回写以减少无谓的 Compose 重组开销。
-                        val now = System.currentTimeMillis()
-                        val prev = lastProgressAt.get()
-                        if (completed == total || (now - prev >= 32L && lastProgressAt.compareAndSet(prev, now))) {
-                            writeLabel = displayName
-                            writeProgress = completed.toFloat() / total
+                    val ordered = arrayOfNulls<ProcessingResult>(totalCount)
+                    val imageEntries = targets.withIndex().filter { it.value.item.kind == MediaKind.IMAGE }
+                    val videoEntries = targets.withIndex().filter { it.value.item.kind == MediaKind.VIDEO }
+
+                    if (imageEntries.isNotEmpty()) {
+                        val imageRequests =
+                            imageEntries.map { ExifImageDateWriter.WriteRequest(it.value.item, it.value.target) }
+                        var reportedImages = 0
+                        val imageResults =
+                            imageWriter.writeBatch(imageRequests, editTargets) { completed, _, displayName ->
+                                val delta = completed - reportedImages
+                                if (delta > 0) {
+                                    reportedImages = completed
+                                    reportProgress(displayName, completedCount.addAndGet(delta))
+                                }
+                            }
+                        imageEntries.forEachIndexed { idx, entry ->
+                            ordered[entry.index] = imageResults[idx]
                         }
                     }
+
+                    if (videoEntries.isNotEmpty()) {
+                        val videoResults =
+                            videoEntries.mapConcurrent { _, entry ->
+                                val result = videoWriter.write(entry.value.item, entry.value.target, editTargets)
+                                reportProgress(entry.value.item.displayName, completedCount.incrementAndGet())
+                                result
+                            }
+                        videoEntries.forEachIndexed { idx, entry ->
+                            ordered[entry.index] = videoResults[idx]
+                        }
+                    }
+
+                    ordered.map { it ?: ProcessingResult.Failed("未知处理结果") }
                 }
             // 只有确实写失败的项目才值得提示来源限制，避免"已经写好了却说不允许写入"。
             val failedItems =
@@ -375,6 +421,17 @@ internal class MediaPicker(
     internal var visualLauncher: ActivityResultLauncher<PickVisualMediaRequest>? = null
     internal var documentLauncher: ActivityResultLauncher<Array<String>>? = null
     internal var treeLauncher: ActivityResultLauncher<Uri?>? = null
+    internal var readMediaPermissionLauncher: ActivityResultLauncher<Array<String>>? = null
+
+    /**
+     * 是否已经为这次会话申请过读取媒体权限。
+     *
+     * 反查媒体库信息（拍摄日期、真实路径）需要它；用户拒绝过就不再弹，只当少了几列信息。
+     */
+    private var libraryAccessRequested = false
+
+    /** 等权限结果期间挂起的动作（继续读所选媒体）。 */
+    private var pendingAfterPermission: (() -> Unit)? = null
 
     /** 是否正在读取所选媒体。 */
     var loading by mutableStateOf(false)
@@ -405,8 +462,29 @@ internal class MediaPicker(
         start(uri = uri, uris = emptyList(), label = "正在读取所选目录…")
     }
 
+    /** 这次选择是否走 SAF（文件夹，或含非相册选择器地址的文件），也就是是否要申请读媒体库。 */
+    private fun needsMediaLibraryAccess(uri: Uri?, uris: List<Uri>): Boolean =
+        uri != null || uris.any { !mediaStoreUris.isPickerUri(it) }
+
+    /** 用户在读取媒体权限弹窗里选完之后继续之前挂起的读取。 */
+    internal fun onReadPermissionResult() {
+        val pending = pendingAfterPermission
+        pendingAfterPermission = null
+        // 无论同意与否都继续：同意之后反查媒体库就能读到拍摄日期，拒绝也不该卡住选媒体。
+        pending?.invoke()
+    }
+
     private fun start(uri: Uri?, uris: List<Uri>, label: String) {
         if (uri == null && uris.isEmpty()) return
+        // 「选择文件」「选择文件夹」拿到的是 SAF 地址：拍摄日期只存在于媒体库记录里，
+        // 而读媒体库需要权限（相册选择器的地址自带一次性授权，不需要）。
+        // 用户拒绝过就直接往下走，只当少了几列信息，不再反复弹窗。
+        if (!hasReadMediaAccess(context) && !libraryAccessRequested && needsMediaLibraryAccess(uri, uris)) {
+            libraryAccessRequested = true
+            pendingAfterPermission = { start(uri, uris, label) }
+            checkNotNull(readMediaPermissionLauncher).launch(readMediaPermissions())
+            return
+        }
         scope.launch {
             loading = true
             loadingLabel = label
@@ -470,6 +548,10 @@ internal fun rememberMediaPicker(
     picker.treeLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) picker.loadTree(uri)
+        }
+    picker.readMediaPermissionLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            picker.onReadPermissionResult()
         }
     return picker
 }

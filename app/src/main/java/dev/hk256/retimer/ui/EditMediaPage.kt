@@ -233,7 +233,7 @@ internal fun EditMediaPage(
     val preferences = remember { UserPreferences(context) }
     // 墙上时钟的解释时区：设置里选了固定偏移就用它，否则跟随设备。
     val zoneId = remember(preferences.editZoneOffsetSeconds) { editZoneOf(preferences.editZoneOffsetSeconds) }
-    val metadataReader = remember(zoneId) { MediaMetadataReader(context.contentResolver, zoneId) }
+    val metadataReader = remember(zoneId) { MediaMetadataReader(context, zoneId) }
     val writer = rememberMediaWriteController(repository, mediaStoreUris, zoneId, preferences)
     val scope = rememberCoroutineScope()
     var media by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
@@ -280,13 +280,7 @@ internal fun EditMediaPage(
             val dates =
                 withContext(Dispatchers.IO) {
                     loaded.mapConcurrent { _, item ->
-                        val date =
-                            if (item.kind == MediaKind.IMAGE) {
-                                metadataReader.readImageTime(repository.uriFor(item))
-                            } else {
-                                null
-                            }
-                        item.id to date
+                        item.id to metadataReader.readTime(item, repository.uriFor(item))
                     }.toMap()
                 }
             fileDates = if (append) fileDates + dates else dates
