@@ -14,8 +14,8 @@ import dev.hk256.retimer.core.MediaDateWriter
 import dev.hk256.retimer.core.MediaItem
 import dev.hk256.retimer.core.MediaKind
 import dev.hk256.retimer.core.Mp4ByteReader
+import dev.hk256.retimer.core.Mp4HeaderLocator
 import dev.hk256.retimer.core.Mp4MovieHeader
-import dev.hk256.retimer.core.Mp4TimeWriter
 import dev.hk256.retimer.core.ProcessingResult
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -67,7 +67,7 @@ class VideoDateWriter(
         }
     }
 
-    /** 原地覆盖 `mvhd` 的 creation_time 与 modification_time，文件长度不变。 */
+    /** 原地覆盖 `mvhd` 以及各条轨道 `tkhd`/`mdia/mdhd` 的 creation_time 与 modification_time，文件长度不变。 */
     private fun patchMovieHeaderTime(uri: Uri, target: Instant) {
         val descriptor = contentResolver.openFileDescriptor(uri, "rw")
             ?: throw IllegalStateException("无法打开媒体写入描述符")
@@ -75,8 +75,15 @@ class VideoDateWriter(
             val header = locateMovieHeader(it) ?: throw IllegalStateException("视频里没有可写入的拍摄时间字段")
             val encoded = header.encodeTime(target)
                 ?: throw IllegalArgumentException("目标时间超出该视频能表示的范围")
+            // 预编码各轨道/媒体头字段，确保写盘前完成校验；同一文件内不同 box 版本可能不同，各自按自身宽度编码。
+            val extraPatches = header.extraTimeFields.mapNotNull { field ->
+                field.encode(target)?.let { bytes -> field.offset to bytes }
+            }
             it.write(header.creationTime.offset, encoded)
             it.write(header.modificationTime.offset, encoded)
+            for ((offset, bytes) in extraPatches) {
+                it.write(offset, bytes)
+            }
         }
     }
 
@@ -97,7 +104,7 @@ class VideoDateWriter(
 
     private fun locateMovieHeader(descriptor: ParcelFileDescriptor): Mp4MovieHeader? {
         val size = descriptor.size() ?: return null
-        return Mp4TimeWriter.locate(Mp4ByteReader { offset, length -> descriptor.read(offset, length) }, size)
+        return Mp4HeaderLocator.locate(Mp4ByteReader { offset, length -> descriptor.read(offset, length) }, size)
     }
 
     /** 容器格式只看类型，类型缺失才退到扩展名：改错格式会写坏文件。 */

@@ -37,7 +37,7 @@ Retimer 是一款用于修复媒体日期和文件时间戳的开源工具，拯
 3. 编辑：`TimeTransform` 算出目标 `Instant`，可以手动编辑覆盖
 4. 修复（写入）：`createWriteRequest` 获取批量写入授权 →
    - 图片：写入 EXIF 信息（`DateTimeOriginal`、`DateTimeDigitized` 和 `DateTime`）
-   - 视频：原地改写 MP4 系容器 `moov/mvhd` 的 creation_time/modification_time（长度不变），其他容器跳过
+   - 视频：原地改写 MP4 系容器 `moov/mvhd` 及各轨道 `trak/tkhd`、`trak/mdia/mdhd` 的 creation_time/modification_time（长度不变），其他容器跳过
    → 回读校验 → 等待媒体库 `DATE_TAKEN` 跟上（`DATE_TAKEN` 由 MediaProvider 按文件元数据重算，应用不能直接改）→ 可选用真实路径 `setLastModified` 同步文件修改时间
 5. 结果：每项返回 成功/部分成功/跳过/失败，失败原因逐条说明并汇总
 

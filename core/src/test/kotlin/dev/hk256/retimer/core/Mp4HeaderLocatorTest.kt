@@ -50,6 +50,30 @@ private fun mvhdPayload(version: Int): ByteArray =
         (if (version == 0) ByteArray(8) else ByteArray(16)) +
         ByteArray(8)
 
+/** tkhd 与 mdhd 同为 FullBox，flags 在 tkhd 中通常非零（如 0x000003），用于验证覆写不会破坏标志位。 */
+private fun tkhdPayload(version: Int, flags: Int = 0x000003): ByteArray =
+    byteArrayOf(
+        version.toByte(),
+        ((flags shr 16) and 0xFF).toByte(),
+        ((flags shr 8) and 0xFF).toByte(),
+        (flags and 0xFF).toByte(),
+    ) +
+        (if (version == 0) ByteArray(8) else ByteArray(16)) +
+        ByteArray(12)
+
+private fun mdhdPayload(version: Int): ByteArray =
+    ByteArray(4).also { it[0] = version.toByte() } +
+        (if (version == 0) ByteArray(8) else ByteArray(16)) +
+        ByteArray(8)
+
+private fun trakBox(tkhdVersion: Int, mdhdVersion: Int): ByteArray =
+    box(
+        "trak",
+        box("tkhd", tkhdPayload(tkhdVersion)) +
+            box("edts", ByteArray(8)) +
+            box("mdia", box("mdhd", mdhdPayload(mdhdVersion)) + box("hdlr", ByteArray(12))),
+    )
+
 private fun arrayReader(bytes: ByteArray): Mp4ByteReader =
     Mp4ByteReader { offset, size ->
         if (offset < 0 || size < 0 || offset + size > bytes.size) {
@@ -238,6 +262,100 @@ class Mp4HeaderLocatorTest {
     fun fieldReadFailureReturnsNull() {
         val header = Mp4TimeField(offset = 1024L, width = 4)
         assertNull(header.read(arrayReader(ByteArray(8))))
+    }
+
+    @Test
+    fun locatesAndPatchesTrackAndMediaHeadersAcrossMultipleTracks() {
+        val mvhd = box("mvhd", mvhdPayload(0))
+        val videoTrak = trakBox(tkhdVersion = 0, mdhdVersion = 0)
+        val audioTrak = trakBox(tkhdVersion = 0, mdhdVersion = 0)
+        val file = ftyp() + box("moov", mvhd + videoTrak + audioTrak) + mdat()
+        val originalSize = file.size
+
+        val header = assertNotNull(Mp4HeaderLocator.locate(arrayReader(file), file.size.toLong()))
+
+        // 2 条轨道 × (tkhd 2 个字段 + mdhd 2 个字段) = 8 个附加字段，加上 mvhd 共 10 个字段。
+        assertEquals(8, header.extraTimeFields.size)
+        assertEquals(10, header.allTimeFields.size)
+
+        val target = Instant.parse("2024-01-31T13:45:59Z")
+        val expected = target.epochSecond + IsoBmffDate.EPOCH_OFFSET_SECONDS
+        for (field in header.allTimeFields) {
+            assertNotNull(field.encode(target)).copyInto(file, field.offset.toInt())
+        }
+
+        assertEquals(originalSize, file.size)
+        for (field in header.allTimeFields) {
+            assertEquals(expected, field.read(arrayReader(file)))
+        }
+        // 验证第一条轨道 tkhd 的 3 字节 flags（0x000003）未被覆写破坏。
+        val firstTkhdFlagsOffset = header.extraTimeFields[0].offset.toInt() - 3
+        assertContentEquals(byteArrayOf(0, 0, 3), file.copyOfRange(firstTkhdFlagsOffset, firstTkhdFlagsOffset + 3))
+    }
+
+    @Test
+    fun mixedVersionTrackHeadersUseTheirOwnWidths() {
+        val file =
+            ftyp() +
+                box(
+                    "moov",
+                    box("mvhd", mvhdPayload(1)) +
+                        trakBox(tkhdVersion = 0, mdhdVersion = 1),
+                ) +
+                mdat()
+
+        val header = assertNotNull(Mp4HeaderLocator.locate(arrayReader(file), file.size.toLong()))
+
+        assertEquals(8, header.fieldWidth)
+        assertEquals(listOf(4, 4, 8, 8), header.extraTimeFields.map { it.width })
+
+        // 2100 年超出 32 位上限：v1 字段可正常编码，v0 字段返回 null 不写坏数据。
+        val farFuture = Instant.parse("2100-01-01T00:00:00Z")
+        assertNotNull(header.encodeTime(farFuture))
+        assertNull(header.extraTimeFields[0].encode(farFuture))
+        assertNull(header.extraTimeFields[1].encode(farFuture))
+        assertNotNull(header.extraTimeFields[2].encode(farFuture))
+        assertNotNull(header.extraTimeFields[3].encode(farFuture))
+    }
+
+    @Test
+    fun locatesTracksAppearingBeforeMovieHeader() {
+        val file =
+            ftyp() +
+                box(
+                    "moov",
+                    trakBox(tkhdVersion = 0, mdhdVersion = 0) +
+                        box("mvhd", mvhdPayload(0)),
+                )
+
+        val header = assertNotNull(Mp4HeaderLocator.locate(arrayReader(file), file.size.toLong()))
+
+        assertEquals(4, header.extraTimeFields.size)
+        assertEquals(6, header.allTimeFields.size)
+    }
+
+    @Test
+    fun skipsInvalidTrackHeaderWithoutFailingMovieHeader() {
+        val badTrak = box("trak", box("tkhd", tkhdPayload(version = 2)) + box("udta", ByteArray(8)))
+        val goodTrak = trakBox(tkhdVersion = 0, mdhdVersion = 0)
+        val file = ftyp() + box("moov", box("mvhd", mvhdPayload(0)) + badTrak + goodTrak)
+
+        val header = assertNotNull(Mp4HeaderLocator.locate(arrayReader(file), file.size.toLong()))
+
+        // 畸形轨道被跳过，主头与后续正常轨道仍完整定位。
+        assertEquals(4, header.extraTimeFields.size)
+    }
+
+    @Test
+    fun locatesTrackHeadersInsideExtendedSizeBoxes() {
+        val extendedMdia = bigSizeBox("mdia", box("mdhd", mdhdPayload(1)))
+        val extendedTrak = bigSizeBox("trak", box("tkhd", tkhdPayload(1)) + extendedMdia)
+        val file = ftyp() + box("moov", box("mvhd", mvhdPayload(0)) + extendedTrak)
+
+        val header = assertNotNull(Mp4HeaderLocator.locate(arrayReader(file), file.size.toLong()))
+
+        assertEquals(4, header.fieldWidth)
+        assertEquals(listOf(8, 8, 8, 8), header.extraTimeFields.map { it.width })
     }
 
     private fun faststartFile(version: Int): ByteArray =

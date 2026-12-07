@@ -15,7 +15,7 @@ fun interface Mp4ByteReader {
     fun read(offset: Long, size: Int): ByteArray?
 }
 
-/** `mvhd` 里一个时间字段的位置与宽度（宽度由 mvhd 版本决定，v0 是 4 字节，v1 是 8 字节）。 */
+/** MP4 时间头（`mvhd` / `tkhd` / `mdhd`）里一个时间字段的位置与宽度（v0 是 4 字节，v1 是 8 字节）。 */
 data class Mp4TimeField(val offset: Long, val width: Int) {
     /** 读出这个字段此刻的值（1904 纪元秒）；读不到返回 null。 */
     fun read(reader: Mp4ByteReader): Long? {
@@ -28,27 +28,18 @@ data class Mp4TimeField(val offset: Long, val width: Int) {
         }
         return value
     }
-}
-
-/** `moov/mvhd` 中两个时间字段的位置。字段本身就是要改写的目标。 */
-data class Mp4MovieHeader(
-    val creationTime: Mp4TimeField,
-    val modificationTime: Mp4TimeField,
-) {
-    /** 两个字段同宽：都由 mvhd 的版本决定。 */
-    val fieldWidth: Int get() = creationTime.width
 
     /**
-     * 把 [instant] 编码成 [fieldWidth] 字节的「1904 纪元秒」。
+     * 把 [instant] 编码成 [width] 字节的「1904 纪元秒」。
      *
-     * 超出这个版本能表示的范围（v0 只有 32 位）时返回 null，让调用方报错而不是写坏文件。
+     * 超出这个版本能表示的范围（v0 只有 32 位）时返回 null，让调用方报错或跳过而不是写坏文件。
      */
-    fun encodeTime(instant: Instant): ByteArray? {
+    fun encode(instant: Instant): ByteArray? {
         val seconds =
             runCatching { Math.addExact(instant.epochSecond, IsoBmffDate.EPOCH_OFFSET_SECONDS) }.getOrNull()
                 ?: return null
         if (seconds < 0L) return null
-        return when (fieldWidth) {
+        return when (width) {
             4 -> if (seconds <= U32_MAX) bytesOf(seconds, 4) else null
             8 -> bytesOf(seconds, 8)
             else -> null
@@ -57,9 +48,36 @@ data class Mp4MovieHeader(
 }
 
 /**
- * 在 ISO-BMFF 文件里定位 `moov/mvhd` 的两个时间字段。
+ * `moov` 中需要同步改写的时间字段集合。
  *
- * 只读出 box 头与 mvhd 头这几十字节，不改动文件；偏移交给调用方去原地覆盖，文件长度不变。
+ * [creationTime]/[modificationTime] 对应 `moov/mvhd`（Android 扫描器与 MediaMetadataRetriever
+ * 读取的基准）；[extraTimeFields] 收集每条 `trak` 下的 `tkhd` 与 `mdia/mdhd` 时间字段，
+ * 一并原地覆写可避免导入桌面端、macOS 相册或专业剪辑软件后轨道时间与主头不一致。
+ */
+data class Mp4MovieHeader(
+    val creationTime: Mp4TimeField,
+    val modificationTime: Mp4TimeField,
+    val extraTimeFields: List<Mp4TimeField> = emptyList(),
+) {
+    /** `mvhd` 两个字段同宽：都由 mvhd 的版本决定。 */
+    val fieldWidth: Int get() = creationTime.width
+
+    /** 所有要覆写的时间字段（先 `mvhd`，再各轨道的 `tkhd`/`mdhd`）。 */
+    val allTimeFields: List<Mp4TimeField>
+        get() = listOf(creationTime, modificationTime) + extraTimeFields
+
+    /**
+     * 把 [instant] 编码成 [fieldWidth] 字节的「1904 纪元秒」。
+     *
+     * 超出这个版本能表示的范围（v0 只有 32 位）时返回 null，让调用方报错而不是写坏文件。
+     */
+    fun encodeTime(instant: Instant): ByteArray? = creationTime.encode(instant)
+}
+
+/**
+ * 在 ISO-BMFF 文件里定位 `moov/mvhd` 以及各条 `trak` 下 `tkhd`/`mdia/mdhd` 的时间字段。
+ *
+ * 只读出 box 头与各时间头的前几字节，不改动文件；偏移交给调用方去原地覆盖，文件长度不变。
  */
 object Mp4HeaderLocator {
     private const val BOX_HEADER_SIZE = 8L
@@ -68,11 +86,12 @@ object Mp4HeaderLocator {
     /** 一个 box 至少要 8 字节的头。 */
     private const val MIN_FILE_SIZE = BOX_HEADER_SIZE
 
-    /** 畸形文件可能让 box 链无限走下去，给一个上限。 */
+    /** 畸形文件可能让 box 链无限走下去，给每个容器层一个上限。 */
     private const val MAX_BOXES = 64
 
     /**
-     * 找到 `moov` 下第一个 `mvhd` 的时间字段；找不到（不是 ISO-BMFF、文件损坏、只有 `moof`）返回 null。
+     * 找到 `moov` 下的 `mvhd` 与各条 `trak` 的 `tkhd`/`mdia/mdhd` 时间字段；
+     * 找不到 `mvhd`（不是 ISO-BMFF、文件损坏、只有 `moof`）返回 null。
      *
      * [fileSize] 是文件的真实长度，用来判断 box 是否越界。
      */
@@ -90,33 +109,87 @@ object Mp4HeaderLocator {
     }
 
     private fun findMovieHeader(reader: Mp4ByteReader, moov: Box): Mp4MovieHeader? {
-        var offset = moov.payloadStart
-        var scanned = 0
-        while (offset + BOX_HEADER_SIZE <= moov.end && scanned < MAX_BOXES) {
-            val box = readBox(reader, offset, moov.end) ?: return null
-            scanned++
-            if (box.type == MVHD) return parseMovieHeader(reader, box)
-            offset = box.end
+        var movieTimes: Pair<Mp4TimeField, Mp4TimeField>? = null
+        val extraFields = mutableListOf<Mp4TimeField>()
+        forEachChildBox(reader, moov) { box ->
+            when (box.type) {
+                MVHD -> if (movieTimes == null) {
+                    movieTimes = parseTimeHeader(reader, box)
+                }
+                TRAK -> collectTrackTimeFields(reader, box, extraFields)
+            }
+        }
+        val (creation, modification) = movieTimes ?: return null
+        return Mp4MovieHeader(creation, modification, extraFields)
+    }
+
+    /** 收集单条 `trak` 内的 `tkhd` 与 `mdia/mdhd` 时间字段；异常或缺失的子 box 静默跳过，不影响主头写入。 */
+    private fun collectTrackTimeFields(
+        reader: Mp4ByteReader,
+        trak: Box,
+        out: MutableList<Mp4TimeField>,
+    ) {
+        var tkhdFound = false
+        var mdhdFound = false
+        forEachChildBox(reader, trak) { box ->
+            when (box.type) {
+                TKHD -> if (!tkhdFound) {
+                    parseTimeHeader(reader, box)?.let { (creation, modification) ->
+                        out += creation
+                        out += modification
+                        tkhdFound = true
+                    }
+                }
+                MDIA -> if (!mdhdFound) {
+                    findMediaHeader(reader, box)?.let { (creation, modification) ->
+                        out += creation
+                        out += modification
+                        mdhdFound = true
+                    }
+                }
+            }
+            if (tkhdFound && mdhdFound) return
+        }
+    }
+
+    private fun findMediaHeader(reader: Mp4ByteReader, mdia: Box): Pair<Mp4TimeField, Mp4TimeField>? {
+        forEachChildBox(reader, mdia) { box ->
+            if (box.type == MDHD) return parseTimeHeader(reader, box)
         }
         return null
     }
 
+    private inline fun forEachChildBox(
+        reader: Mp4ByteReader,
+        container: Box,
+        action: (Box) -> Unit,
+    ) {
+        var offset = container.payloadStart
+        var scanned = 0
+        while (offset + BOX_HEADER_SIZE <= container.end && scanned < MAX_BOXES) {
+            val box = readBox(reader, offset, container.end) ?: return
+            scanned++
+            action(box)
+            offset = box.end
+        }
+    }
+
     /**
-     * mvhd 头：1 字节版本 + 3 字节标志，其后两个时间字段，再往后才是 timescale/duration。
-     * 与 Stagefright 的读法一致（v0 字段宽 4，v1 宽 8）。
+     * `mvhd` / `tkhd` / `mdhd` 均为 FullBox，开头布局完全一致：1 字节版本 + 3 字节标志，
+     * 其后紧跟 creation_time 与 modification_time（v0 各宽 4 字节，v1 各宽 8 字节）。
      */
-    private fun parseMovieHeader(reader: Mp4ByteReader, mvhd: Box): Mp4MovieHeader? {
-        val head = reader.read(mvhd.payloadStart, 4) ?: return null
+    private fun parseTimeHeader(reader: Mp4ByteReader, box: Box): Pair<Mp4TimeField, Mp4TimeField>? {
+        val head = reader.read(box.payloadStart, 4) ?: return null
         val width =
             when (head[0].toInt()) {
                 0 -> 4
                 1 -> 8
                 else -> return null
             }
-        val creation = mvhd.payloadStart + 4
+        val creation = box.payloadStart + 4
         val modification = creation + width
-        if (modification + width > mvhd.end) return null
-        return Mp4MovieHeader(Mp4TimeField(creation, width), Mp4TimeField(modification, width))
+        if (modification + width > box.end) return null
+        return Mp4TimeField(creation, width) to Mp4TimeField(modification, width)
     }
 
     /** box 头：4 字节大小 + 4 字节类型；大小为 1 时后接 8 字节扩展大小，为 0 时延伸到 [limit]。 */
@@ -171,6 +244,10 @@ object Mp4HeaderLocator {
 
     private const val MOOV = "moov"
     private const val MVHD = "mvhd"
+    private const val TRAK = "trak"
+    private const val TKHD = "tkhd"
+    private const val MDIA = "mdia"
+    private const val MDHD = "mdhd"
 }
 
 private const val U32_MAX = 0xFFFF_FFFFL
