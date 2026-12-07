@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import dev.hk256.retimer.core.EditTargets
 import dev.hk256.retimer.core.ExifDateField
+import dev.hk256.retimer.core.ExifTime
 import dev.hk256.retimer.core.MediaDateWriter
 import dev.hk256.retimer.core.MediaItem
 import dev.hk256.retimer.core.MediaKind
@@ -45,6 +46,9 @@ class ExifImageDateWriter(
             // 不再依赖读取设备的时区。
             val offset = offsetFormatter.format(localTarget)
             val fields = targets.exifDateFields.ifEmpty { EditTargets.DefaultExifDateFields }
+            var syncGpsTimestamps = false
+            var gpsDate: String? = null
+            var gpsTime: String? = null
             contentResolver.openFileDescriptor(uri, "rw")?.use { descriptor ->
                 val exif = ExifInterface(descriptor.fileDescriptor)
                 // 只改选中的时间标签及各自成对的偏移标签，避免未选中的时间与新偏移错配。
@@ -52,12 +56,29 @@ class ExifImageDateWriter(
                     exif.setAttribute(field.dateTag(), date)
                     exif.setAttribute(field.offsetTag(), offset)
                 }
+                // 仅当原图已存在 GPS 时间戳时同步更新为 UTC，避免无 GPS 信息的照片被凭空写入 GPS 标签。
+                val hasGpsTimestamp =
+                    !exif.getAttribute(ExifInterface.TAG_GPS_DATESTAMP).isNullOrBlank() ||
+                        !exif.getAttribute(ExifInterface.TAG_GPS_TIMESTAMP).isNullOrBlank()
+                if (hasGpsTimestamp) {
+                    val (formattedGpsDate, formattedGpsTime) = ExifTime.formatGpsUtc(target)
+                    exif.setAttribute(ExifInterface.TAG_GPS_DATESTAMP, formattedGpsDate)
+                    exif.setAttribute(ExifInterface.TAG_GPS_TIMESTAMP, formattedGpsTime)
+                    syncGpsTimestamps = true
+                    gpsDate = formattedGpsDate
+                    gpsTime = formattedGpsTime
+                }
                 exif.saveAttributes()
             } ?: return ProcessingResult.Failed("无法打开媒体写入描述符")
 
             val verified = contentResolver.openFileDescriptor(uri, "r")?.use { descriptor ->
                 val exif = ExifInterface(descriptor.fileDescriptor)
-                fields.all { field -> exif.getAttribute(field.dateTag()) == date }
+                val datesMatched = fields.all { field -> exif.getAttribute(field.dateTag()) == date }
+                val gpsMatched =
+                    !syncGpsTimestamps ||
+                        (exif.getAttribute(ExifInterface.TAG_GPS_DATESTAMP) == gpsDate &&
+                            exif.getAttribute(ExifInterface.TAG_GPS_TIMESTAMP) == gpsTime)
+                datesMatched && gpsMatched
             } == true
             if (!verified) return ProcessingResult.Failed("写入后校验失败")
 

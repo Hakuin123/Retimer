@@ -148,4 +148,10 @@ class ExifTimeTest {
         assertNull(ExifTime.parse("not a date", fallback))
         assertNull(ExifTime.parse("2024:13:31 13:45:59", fallback))
     }
+
+    @Test
+    fun formatsGpsUtcDateAndTimeStamps() {
+        val instant = Instant.parse("2024-01-31T16:05:09.789Z")
+        assertEquals("2024:01:31" to "16:05:09", ExifTime.formatGpsUtc(instant))
+    }
 }

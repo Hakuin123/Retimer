@@ -23,6 +23,22 @@ object ExifTime {
     private val formatter =
         DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss", Locale.US)
             .withResolverStyle(ResolverStyle.STRICT)
+    private val gpsDateFormatter =
+        DateTimeFormatter.ofPattern("uuuu:MM:dd", Locale.US)
+            .withResolverStyle(ResolverStyle.STRICT)
+    private val gpsTimeFormatter =
+        DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+            .withResolverStyle(ResolverStyle.STRICT)
+
+    /**
+     * 把 [instant] 格式化为 EXIF GPS UTC 标签（`GPSDateStamp` 与 `GPSTimeStamp`）。
+     *
+     * EXIF 规范要求 GPS 时间始终以 UTC 记录，分别对应 `uuuu:MM:dd` 与 `HH:mm:ss`。
+     */
+    fun formatGpsUtc(instant: Instant): Pair<String, String> {
+        val utc = instant.atOffset(ZoneOffset.UTC)
+        return gpsDateFormatter.format(utc) to gpsTimeFormatter.format(utc)
+    }
 
     /**
      * 把一个 EXIF 日期时间字符串换算成 [Instant]；字符串不合法时返回 null。
