@@ -13,12 +13,15 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.snap
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,7 +40,9 @@ import androidx.compose.material.icons.rounded.Handyman
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.TextFields
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.AlertDialog
@@ -62,26 +67,38 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.unit.dp
+import dev.hk256.retimer.core.MediaItem
 import dev.hk256.retimer.data.AppSettingsState
 import dev.hk256.retimer.data.FilenameRuleState
+import dev.hk256.retimer.data.UserPreferences
+import dev.hk256.retimer.data.editZoneOf
+import dev.hk256.retimer.media.MediaMetadataReader
+import dev.hk256.retimer.media.MediaStoreReinserter
+import dev.hk256.retimer.media.MediaStoreRepository
+import dev.hk256.retimer.media.MediaStoreUris
 import dev.hk256.retimer.ui.components.ExpressiveListItem
 import dev.hk256.retimer.ui.components.FilledInfoCard
 import dev.hk256.retimer.ui.components.ScreenHeadline
 import dev.hk256.retimer.ui.components.SectionCardCorner
 import dev.hk256.retimer.ui.theme.AppMotion
 import dev.hk256.retimer.ui.theme.AppTypeScale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class AppPage(
     val label: String,
@@ -315,7 +332,11 @@ fun MediaTimeFixerApp(
                                 onFlowActiveChange = { flowActive = it },
                                 onTopBarScrollReset = ::resetTopBarScroll,
                             )
-                        AppPage.TOOLS -> ToolsPage(onShowMessage = ::showMessage)
+                        AppPage.TOOLS ->
+                            ToolsPage(
+                                settings = settings,
+                                onShowMessage = ::showMessage,
+                            )
                         AppPage.SETTINGS ->
                             SettingsPage(
                                 settings = settings,
@@ -357,8 +378,16 @@ fun MediaTimeFixerApp(
     }
 }
 
+private enum class ToolAction {
+    GALLERY_ORDER_REPAIR,
+    METADATA_VIEWER,
+    BATCH_RENAME,
+    HISTORY,
+}
+
 /** 小工具条目：图标、标题、一句话说明。 */
 private data class ToolEntry(
+    val action: ToolAction,
     val icon: ImageVector,
     val title: String,
     val description: String,
@@ -367,14 +396,52 @@ private data class ToolEntry(
 /** 小工具清单，顺序即渲染顺序。 */
 private val ToolEntries: List<ToolEntry> =
     listOf(
-        ToolEntry(Icons.AutoMirrored.Rounded.ManageSearch, "元数据查看器", "查看照片和视频中的元数据"),
-        ToolEntry(Icons.Rounded.TextFields, "批量重命名", "按规则批量重命名照片和视频文件"),
-        ToolEntry(Icons.Rounded.History, "处理记录", "查看成功、跳过和失败的任务"),
+        ToolEntry(
+            ToolAction.GALLERY_ORDER_REPAIR,
+            Icons.Rounded.SwapVert,
+            "修复相册排序",
+            "按拍摄时间重插媒体库条目，解决按入库时间排序错乱的问题",
+        ),
+        ToolEntry(ToolAction.METADATA_VIEWER, Icons.AutoMirrored.Rounded.ManageSearch, "元数据查看器", "查看照片和视频中的元数据"),
+        ToolEntry(ToolAction.BATCH_RENAME, Icons.Rounded.TextFields, "批量重命名", "按规则批量重命名照片和视频文件"),
+        ToolEntry(ToolAction.HISTORY, Icons.Rounded.History, "处理记录", "查看成功、跳过和失败的任务"),
     )
 
 /** 与设置页同一套排版：页头、介绍卡片、分组标题、分组列表。 */
 @Composable
-private fun ToolsPage(onShowMessage: (String) -> Unit) {
+private fun ToolsPage(
+    settings: AppSettingsState,
+    onShowMessage: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val repository = remember { MediaStoreRepository(context.contentResolver) }
+    val mediaStoreUris = remember { MediaStoreUris(context) }
+    val preferences = remember { UserPreferences(context) }
+    val zoneId = remember(settings.editZoneOffsetSeconds) { editZoneOf(settings.editZoneOffsetSeconds) }
+    val metadataReader = remember(zoneId) { MediaMetadataReader(context.contentResolver, zoneId) }
+    val reinserter =
+        remember(metadataReader) {
+            MediaStoreReinserter(context, repository, mediaStoreUris, metadataReader)
+        }
+
+    var sheetOpen by remember { mutableStateOf(false) }
+    var pendingItems by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
+    var enforceSecondSpacing by remember { mutableStateOf(false) }
+    var running by remember { mutableStateOf(false) }
+    var progress by remember { mutableFloatStateOf(0f) }
+    var progressLabel by remember { mutableStateOf("") }
+    var resultMessage by remember { mutableStateOf<String?>(null) }
+
+    val picker =
+        rememberMediaPicker(repository, mediaStoreUris) { loaded ->
+            if (loaded.isEmpty()) {
+                onShowMessage("未选择任何媒体")
+            } else {
+                pendingItems = loaded
+            }
+        }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
@@ -410,7 +477,12 @@ private fun ToolsPage(onShowMessage: (String) -> Unit) {
                         icon = tool.icon,
                         headline = tool.title,
                         supporting = tool.description,
-                        onClick = { onShowMessage("敬请期待") },
+                        onClick = {
+                            when (tool.action) {
+                                ToolAction.GALLERY_ORDER_REPAIR -> sheetOpen = true
+                                else -> onShowMessage("敬请期待")
+                            }
+                        },
                         trailing = {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
@@ -422,5 +494,114 @@ private fun ToolsPage(onShowMessage: (String) -> Unit) {
                 }
             }
         }
+    }
+
+    if (sheetOpen) {
+        MediaSourceSheet(
+            onDismiss = { sheetOpen = false },
+            onPickVisual = {
+                sheetOpen = false
+                picker.pickVisual()
+            },
+            onPickDocument = {
+                sheetOpen = false
+                picker.pickDocument()
+            },
+            onPickTree = {
+                sheetOpen = false
+                picker.pickTree()
+            },
+        )
+    }
+
+    if (picker.loading) {
+        MediaProgressDialog(progress = 0f, label = picker.loadingLabel, title = "正在读取")
+    }
+
+    if (running) {
+        MediaProgressDialog(progress = progress, label = progressLabel, title = "正在修复相册排序")
+    }
+
+    if (pendingItems.isNotEmpty() && !running) {
+        AlertDialog(
+            onDismissRequest = { pendingItems = emptyList() },
+            title = { Text("修复 ${pendingItems.size} 项的相册排序？", style = AppTypeScale.dialogTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        "将按每项媒体的真实拍摄时间从旧到新，以安全方式重建媒体库条目并清理旧条目，使依赖入库时间（DATE_ADDED）排序的相册恢复正确顺序",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Row(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { enforceSecondSpacing = !enforceSecondSpacing },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = enforceSecondSpacing,
+                            onCheckedChange = { enforceSecondSpacing = it },
+                        )
+                        Text(
+                            "按秒间隔（每项约 1 秒，保证顺序递增）",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val itemsToFix = pendingItems
+                        pendingItems = emptyList()
+                        val spacing = enforceSecondSpacing
+                        val syncModified = preferences.syncFileModifiedTime
+                        scope.launch {
+                            running = true
+                            progress = 0f
+                            try {
+                                val report =
+                                    withContext(Dispatchers.IO) {
+                                        reinserter.reinsert(
+                                            items = itemsToFix,
+                                            enforceSecondSpacing = spacing,
+                                            syncFileModifiedTime = syncModified,
+                                        ) { completed, total, label ->
+                                            progressLabel = label
+                                            progress = if (total > 0) completed.toFloat() / total else 0f
+                                        }
+                                    }
+                                resultMessage = report.summarize()
+                            } finally {
+                                running = false
+                                progress = 0f
+                                progressLabel = ""
+                            }
+                        }
+                    },
+                ) {
+                    Text("开始修复", style = MaterialTheme.typography.labelLarge)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingItems = emptyList() }) {
+                    Text("取消", style = MaterialTheme.typography.labelLarge)
+                }
+            },
+        )
+    }
+
+    resultMessage?.let { message ->
+        AlertDialog(
+            onDismissRequest = { resultMessage = null },
+            title = { Text("相册排序修复完成", style = AppTypeScale.dialogTitle) },
+            text = { Text(message, style = MaterialTheme.typography.bodyMedium) },
+            confirmButton = {
+                TextButton(onClick = { resultMessage = null }) {
+                    Text("完成", style = MaterialTheme.typography.labelLarge)
+                }
+            },
+        )
     }
 }
